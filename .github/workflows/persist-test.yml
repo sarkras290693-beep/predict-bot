@@ -12,17 +12,9 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - name: Проверка сохранения состояния
+      - name: Сохранить состояние через keepalive.save()
         run: |
-          set -x
-          git config user.name "bot"
-          git config user.email "bot@users.noreply.github.com"
           mkdir -p data
-          echo "test $(date -u)" > data/persist_test.txt
-          git add -f data
-          git diff --cached --quiet && echo "НЕТ ИЗМЕНЕНИЙ" || echo "изменения есть"
-          git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -qm "state: persist test"
-          echo "commit rc=$?"
-          git pull --rebase --autostash -q origin main; echo "pull rc=$?"
-          git push -q origin HEAD:main; echo "push rc=$?"
+          echo "{\"test\": $(date +%s)}" > data/sent.json
+          python -c "import keepalive; print('результат:', keepalive.save())"
           git log --oneline -3

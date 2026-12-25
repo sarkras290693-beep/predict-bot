@@ -46,24 +46,46 @@ def restore() -> None:
         git("checkout", "--", "data")
 
 
-def save() -> None:
-    """Закоммитить состояние data/ и отправить в репозиторий."""
+def save() -> bool:
+    """Закоммитить состояние data/ и отправить в репозиторий.
+
+    Возвращает True при успехе. Любая проблема печатается в лог целиком,
+    чтобы её было видно в логах GitHub Actions.
+    """
     data = ROOT / "data"
     if not data.exists():
-        return
+        print("[state] папки data/ нет — сохранять нечего", flush=True)
+        return False
     if LOCAL_ONLY:
-        return
-    git("add", "-f", "data")
+        return False
+
+    def run(*args: str, label: str) -> bool:
+        r = git(*args)
+        if r.returncode != 0:
+            print(f"[state] {label} — код {r.returncode}", flush=True)
+            print(f"[state] stdout: {r.stdout.strip()[:500]}", flush=True)
+            print(f"[state] stderr: {r.stderr.strip()[:500]}", flush=True)
+        return r.returncode == 0
+
+    run("add", "-f", "data", label="git add")
     if git("diff", "--cached", "--quiet").returncode == 0:
-        return  # изменений нет
-    git("-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com",
-        "commit", "-qm", "state: %d" % int(time.time()))
+        print("[state] изменений в data/ нет", flush=True)
+        return True
+
+    run("-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com",
+        "commit", "-qm", "state: %d" % int(time.time()), label="git commit")
+
     br = branch()
-    for _ in range(3):
-        git("pull", "--rebase", "--autostash", "-q", "origin", br)
-        if git("push", "-q", "origin", f"HEAD:{br}").returncode == 0:
-            return
+    print(f"[state] ветка: {br}", flush=True)
+    for attempt in range(1, 4):
+        run("fetch", "-q", "origin", br, label=f"git fetch (попытка {attempt})")
+        run("rebase", "-q", f"origin/{br}", label=f"git rebase (попытка {attempt})")
+        if run("push", "-q", "origin", f"HEAD:{br}", label=f"git push (попытка {attempt})"):
+            print(f"[state] сохранено, попытка {attempt}", flush=True)
+            return True
         time.sleep(3)
+    print("[state] НЕ УДАЛОСЬ сохранить состояние", flush=True)
+    return False
 
 
 def main() -> None:
