@@ -20,7 +20,7 @@ def mask(v: str) -> str:
 
 async def main() -> int:
     print(f"python: {sys.version.split()[0]}")
-    print(f"токен Telegram: {mask(config.TELEGRAM_BOT_TOKEN)}")
+    print(f"токен Telegram: {mask(config.TOKEN)}")
     print(f"канал: {config.CHANNEL or 'НЕ ЗАДАН'}")
     print(f"токен MAX: {mask(config.MAX_TOKEN)}")
 
@@ -28,7 +28,7 @@ async def main() -> int:
     async with aiohttp.ClientSession() as s:
         # 1) Telegram: бот и доступ к каналу
         try:
-            async with s.get(f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/getMe",
+            async with s.get(f"https://api.telegram.org/bot{config.TOKEN}/getMe",
                              timeout=aiohttp.ClientTimeout(total=20)) as r:
                 d = await r.json()
                 print(f"[1] getMe: {r.status} @{d['result']['username']}")
@@ -36,7 +36,7 @@ async def main() -> int:
             ok = False
             print(f"[1] getMe: ОШИБКА {e}")
         try:
-            async with s.get(f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/getChat",
+            async with s.get(f"https://api.telegram.org/bot{config.TOKEN}/getChat",
                              params={"chat_id": config.CHANNEL},
                              timeout=aiohttp.ClientTimeout(total=20)) as r:
                 d = await r.json()
