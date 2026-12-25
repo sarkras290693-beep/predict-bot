@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Супервизор бота для бесплатного запуска на GitHub Actions.
+
+Что делает:
+  • запускает bot.py и перезапускает его при падении;
+  • каждые STATE_PUSH_SECONDS сохраняет data/*.json в репозиторий,
+    чтобы между запусками не терять «что уже отправлено» (иначе после
+    каждого перезапуска прилетали бы дубли карточек);
+  • останавливается сам за 15 минут до лимита job'а GitHub (6 часов).
+
+Переменные окружения:
+  STATE_PUSH_SECONDS  — как часто коммитить состояние (по умолчанию 600 = 10 мин)
+  MAX_RUNTIME_SECONDS — сколько работать до мягкой остановки (по умолчанию 5ч45м)
+  STATE_LOCAL_ONLY=1  — не трогать git (для локального запуска)
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent
+PUSH_EVERY = int(os.environ.get("STATE_PUSH_SECONDS", "600"))
+MAX_RUNTIME = int(os.environ.get("MAX_RUNTIME_SECONDS", str(5 * 3600 + 45 * 60)))
+LOCAL_ONLY = os.environ.get("STATE_LOCAL_ONLY") == "1"
+
+
+def git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(ROOT), *args],
+                          capture_output=True, text=True)
+
+
+def branch() -> str:
+    r = git("rev-parse", "--abbrev-ref", "HEAD")
+    return r.stdout.strip() or "main"
+
+
+def restore() -> None:
+    """Подтянуть сохранённое состояние из репозитория."""
+    if LOCAL_ONLY:
+        return
+    git("fetch", "--depth=1", "origin", branch())
+    if not (ROOT / "data" / "sent.json").exists():
+        git("checkout", "--", "data")
+
+
+def save() -> None:
+    """Закоммитить состояние data/ и отправить в репозиторий."""
+    data = ROOT / "data"
+    if not data.exists():
+        return
+    if LOCAL_ONLY:
+        return
+    git("add", "-f", "data")
+    if git("diff", "--cached", "--quiet").returncode == 0:
+        return  # изменений нет
+    git("-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com",
+        "commit", "-qm", "state: %d" % int(time.time()))
+    br = branch()
+    for _ in range(3):
+        git("pull", "--rebase", "--autostash", "-q", "origin", br)
+        if git("push", "-q", "origin", f"HEAD:{br}").returncode == 0:
+            return
+        time.sleep(3)
+
+
+def main() -> None:
+    restore()
+    deadline = time.time() + MAX_RUNTIME
+    last_save = time.time()
+
+    while time.time() < deadline:
+        print("[supervisor] запуск bot.py", flush=True)
+        proc = subprocess.Popen([sys.executable, "bot.py"], cwd=ROOT)
+        while proc.poll() is None:
+            time.sleep(5)
+            if time.time() - last_save > PUSH_EVERY:
+                save()
+                last_save = time.time()
+            if time.time() >= deadline:
+                print("[supervisor] подходит к лимиту времени — мягкая остановка", flush=True)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=25)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                save()
+                return
+        print(f"[supervisor] bot.py завершился с кодом {proc.returncode}, "
+              f"перезапуск через 10 с", flush=True)
+        save()
+        last_save = time.time()
+        time.sleep(10)
+
+
+if __name__ == "__main__":
+    main()

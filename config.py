@@ -1,0 +1,177 @@
+"""Конфигурация бота: токен, лиги, параметры модели."""
+import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+DATA_DIR.mkdir(exist_ok=True)
+
+
+def _load_dotenv(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key, val = key.strip(), val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+_load_dotenv(BASE_DIR / ".env")
+
+TOKEN: str = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+
+# Канал для публикации прогнозов: @username или числовой id (например -100...)
+CHANNEL: str = os.environ.get("TELEGRAM_CHANNEL", "").strip()
+# Да = слать прогнозы только в канал (личные подписки игнорируются)
+CHANNEL_ONLY: bool = os.environ.get("TELEGRAM_CHANNEL_ONLY", "").strip().lower() in ("1", "true", "yes")
+
+# --- MAX (мессенджер) ------------------------------------------------------
+# Bot API: https://platform-api2.max.ru, токен только в заголовке Authorization.
+# Бот создаётся на business.max.ru (нужен верифицированный профиль ИП/юрлица/самозанятого).
+MAX_TOKEN: str = os.environ.get("MAX_BOT_TOKEN", "").strip()
+# Один или несколько chat_id каналов/чатов через запятую
+MAX_CHAT_IDS: list[str] = [
+    c.strip() for c in os.environ.get("MAX_CHAT_ID", "").replace(";", ",").split(",") if c.strip()
+]
+MAX_ENABLED: bool = bool(MAX_TOKEN and MAX_CHAT_IDS)
+
+# --- Источники -------------------------------------------------------------
+ESPN_HOCKEY_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard"
+ESPN_HOCKEY_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/summary?event={id}"
+ESPN_HOCKEY_STANDINGS = "https://site.api.espn.com/apis/v2/sports/hockey/nhl/standings"
+ESPN_SOCCER_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/soccer/{lg}/scoreboard"
+ESPN_SOCCER_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/soccer/{lg}/summary?event={id}"
+ESPN_SOCCER_STANDINGS = "https://site.api.espn.com/apis/v2/sports/soccer/{lg}/standings"
+ESPN_BASKETBALL_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/{lg}/scoreboard"
+ESPN_BASKETBALL_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/basketball/{lg}/summary?event={id}"
+ESPN_BASKETBALL_STANDINGS = "https://site.api.espn.com/apis/v2/sports/basketball/{lg}/standings"
+
+KHL_SITE = "https://www.khl.ru"
+KHL_TOURNAMENT = 1436  # регулярный чемпионат 2026-27
+
+# Лиги футбола: ключ ESPN -> русское имя, средний тотал матчей лиги.
+# Все лиги, доступные на site.api.espn.com (проверены HTTP 200).
+SOCCER_LEAGUES: dict[str, dict] = {
+    # --- Топ-5 и Еврокубки ---
+    "eng.1": {"name": "АПЛ", "avg_total": 2.90},
+    "esp.1": {"name": "Ла Лига", "avg_total": 2.75},
+    "ita.1": {"name": "Серия А", "avg_total": 2.75},
+    "ger.1": {"name": "Бундеслига", "avg_total": 3.10},
+    "fra.1": {"name": "Лига 1", "avg_total": 2.80},
+    "uefa.champions": {"name": "Лига чемпионов", "avg_total": 2.95},
+    "uefa.europa": {"name": "Лига Европы", "avg_total": 2.85},
+    "uefa.europa.conf": {"name": "Лига Конференций", "avg_total": 2.80},
+    # --- Европа: чемпионаты ---
+    "por.1": {"name": "Лига Португалии", "avg_total": 2.60},
+    "ned.1": {"name": "Эредивизи", "avg_total": 3.00},
+    "tur.1": {"name": "Суперлига Турции", "avg_total": 2.70},
+    "bel.1": {"name": "Лига Бельгии", "avg_total": 2.85},
+    "sco.1": {"name": "Премьершип Шотландии", "avg_total": 2.70},
+    "gre.1": {"name": "Суперлига Греции", "avg_total": 2.40},
+    "sui.1": {"name": "Суперлига Швейцарии", "avg_total": 2.80},
+    "aut.1": {"name": "Бундеслига Австрии", "avg_total": 2.90},
+    "den.1": {"name": "Суперлига Дании", "avg_total": 2.70},
+    "nor.1": {"name": "Элитсериен", "avg_total": 2.80},
+    "swe.1": {"name": "Алльсвенскан", "avg_total": 2.75},
+    "fin.1": {"name": "Вейккауслига", "avg_total": 2.50},
+    "rou.1": {"name": "Лига 1 Румынии", "avg_total": 2.40},
+    "isr.1": {"name": "Премьер-лига Израиля", "avg_total": 2.50},
+    "irl.1": {"name": "Премьер-лига Ирландии", "avg_total": 2.45},
+    "wal.1": {"name": "Премьершип Уэльса", "avg_total": 2.50},
+    "mlt.1": {"name": "Чемпионат Мальты", "avg_total": 2.40},
+    "cyp.1": {"name": "Чемпионат Кипра", "avg_total": 2.45},
+    # --- Вторые дивизионы ---
+    "eng.2": {"name": "Чемпионшип", "avg_total": 2.55},
+    "eng.3": {"name": "Лига 1 Англии", "avg_total": 2.50},
+    "esp.2": {"name": "Ла Лига 2", "avg_total": 2.45},
+    "ita.2": {"name": "Серия B", "avg_total": 2.45},
+    "ger.2": {"name": "2. Бундеслига", "avg_total": 2.75},
+    "fra.2": {"name": "Лига 2", "avg_total": 2.45},
+    "ned.2": {"name": "Эрстедивизи", "avg_total": 2.80},
+    "tur.2": {"name": "Первая лига Турции", "avg_total": 2.60},
+    "bra.2": {"name": "Серия B Бразилии", "avg_total": 2.30},
+    "arg.2": {"name": "Примера B Аргентины", "avg_total": 2.30},
+    "sco.2": {"name": "Чемпионшип Шотландии", "avg_total": 2.55},
+    # --- Россия ---
+    "rus.1": {"name": "РПЛ", "avg_total": 2.50},
+    # --- Америка ---
+    "usa.1": {"name": "MLS", "avg_total": 2.90},
+    "mex.1": {"name": "Лига MX", "avg_total": 2.55},
+    "bra.1": {"name": "Серия А Бразилии", "avg_total": 2.50},
+    "arg.1": {"name": "Лига Аргентины", "avg_total": 2.35},
+    "col.1": {"name": "Лига Колумбии", "avg_total": 2.35},
+    "uru.1": {"name": "Лига Уругвая", "avg_total": 2.35},
+    "par.1": {"name": "Лига Парагвая", "avg_total": 2.40},
+    "ecu.1": {"name": "Лига Эквадора", "avg_total": 2.35},
+    "bol.1": {"name": "Лига Боливии", "avg_total": 2.60},
+    "per.1": {"name": "Лига Перу", "avg_total": 2.40},
+    "ven.1": {"name": "Лига Венесуэлы", "avg_total": 2.40},
+    "crc.1": {"name": "Лига Коста-Рики", "avg_total": 2.40},
+    "gua.1": {"name": "Лига Гватемалы", "avg_total": 2.40},
+    "slv.1": {"name": "Лига Сальвадора", "avg_total": 2.35},
+    # --- Азия и Океания ---
+    "jpn.1": {"name": "Джей-лига", "avg_total": 2.70},
+    "chn.1": {"name": "Суперлига Китая", "avg_total": 2.65},
+    "tha.1": {"name": "Премьер-лига Таиланда", "avg_total": 2.70},
+    "idn.1": {"name": "Лига 1 Индонезии", "avg_total": 2.55},
+    "sgp.1": {"name": "Премьер-лига Сингапура", "avg_total": 2.70},
+    "ind.1": {"name": "И-Лига Индии", "avg_total": 2.60},
+    "nga.1": {"name": "Премьер-лига Нигерии", "avg_total": 2.40},
+    # --- Сборные ---
+    "fifa.world": {"name": "Чемпионат мира", "avg_total": 2.60},
+    "fifa.worldq.afc": {"name": "Отбор ЧМ (АФК)", "avg_total": 2.60},
+    "fifa.worldq.conmebol": {"name": "Отбор ЧМ (КОНМЕБОЛ)", "avg_total": 2.50},
+}
+
+# Баскетбольные лиги (все, что отдаёт ESPN без ключа).
+# avg_total — средний тотал очков за матч; period_minutes — длина периода (четверти/половины).
+BASKETBALL_LEAGUES: dict[str, dict] = {
+    "nba": {"name": "NBA", "avg_total": 228.0, "period_minutes": 12.0, "periods": 4},
+    "wnba": {"name": "WNBA", "avg_total": 160.0, "period_minutes": 10.0, "periods": 4},
+    "mens-college-basketball": {"name": "NCAA (муж.)", "avg_total": 146.0, "period_minutes": 20.0, "periods": 2},
+    "womens-college-basketball": {"name": "NCAA (жен.)", "avg_total": 136.0, "period_minutes": 10.0, "periods": 4},
+    "nba-development": {"name": "G-Лига", "avg_total": 224.0, "period_minutes": 12.0, "periods": 4},
+    "nbl": {"name": "NBL Австралии", "avg_total": 180.0, "period_minutes": 10.0, "periods": 4},
+    "fiba": {"name": "FIBA", "avg_total": 158.0, "period_minutes": 10.0, "periods": 4},
+}
+
+# Сколько лиг опрашивать параллельно (ESPN)
+LEAGUE_CONCURRENCY = 10
+
+# --- Параметры модели хоккея (все периоды) --------------------------------
+NHL_AVG_TOTAL = 6.10        # средний тотал матча NHL
+KHL_AVG_TOTAL = 5.20        # средний тотал матча КХЛ
+PERIOD_MINUTES = 20.0       # длина периода по часам
+OT_MINUTES = 5.0            # овертайм (регулярка)
+OT_EXP_GOALS = 0.85         # ожидаемый тотал голов в овертайме (3 на 3)
+# доля голов по периодам матча (сумма = 1.0)
+PERIOD_SHARES: dict[int, float] = {1: 0.33, 2: 0.34, 3: 0.33}
+P2_SHARE = 0.34             # совместимость: доля 2-го периода
+P1_SHARE = 0.33             # совместимость: доля 1-го периода
+P2_MINUTES = 20.0           # совместимость
+BOOST_TRAILING = 1.06       # отстающая команда атакует активнее
+BOOST_LEADING = 0.98        # ведущая команда
+
+# --- Параметры модели баскетбола ------------------------------------------
+# доля очков по периодам (последняя четверть чуть результативнее)
+BASKETBALL_PERIOD_SHARES: dict[int, float] = {1: 0.245, 2: 0.250, 3: 0.250, 4: 0.255}
+BASKETBALL_SD_RATIO = 0.28  # сигма очков команды за период ≈ 0.28 * среднего
+BASKETBALL_SD_FLOOR = 1.5
+BASKETBALL_BTTS_LINE = 0.80  # линия «каждая команда наберёт» = 80% от среднего команды за период
+
+# --- Параметры модели футбола (таймы) -------------------------------------
+FIRST_HALF_SHARE = 0.42
+SECOND_HALF_SHARE = 0.58
+HALF_MINUTES = 45.0
+
+# --- Служебное -------------------------------------------------------------
+SCAN_INTERVAL = 60          # секунд между опросами источников (много лиг)
+STANDINGS_TTL = 12 * 3600   # кэш таблиц (сек)
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "ApplesWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)

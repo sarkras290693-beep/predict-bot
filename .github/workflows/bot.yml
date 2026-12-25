@@ -1,0 +1,52 @@
+name: predict-bot
+
+# Бесплатный вариант «всегда включён»: запуск каждые 3 часа по 5ч45м.
+# Следующий запуск стоит в очереди (concurrency) и подхватывает сразу после
+# окончания предыдущего — так покрытие получается почти непрерывное.
+on:
+  schedule:
+    - cron: "0 */3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: predict-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Зависимости
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: .env из секретов
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHANNEL: ${{ secrets.TELEGRAM_CHANNEL }}
+          MAX_TOKEN: ${{ secrets.MAX_BOT_TOKEN }}
+          MAX_CHAT: ${{ secrets.MAX_CHAT_ID }}
+        run: |
+          {
+            echo "TELEGRAM_BOT_TOKEN=${TG_TOKEN}"
+            echo "TELEGRAM_CHANNEL=${TG_CHANNEL}"
+            echo "TELEGRAM_CHANNEL_ONLY=1"
+            echo "MAX_BOT_TOKEN=${MAX_TOKEN}"
+            echo "MAX_CHAT_ID=${MAX_CHAT}"
+          } > .env
+          # не печатаем сам токен
+          echo "строк в .env: $(wc -l < .env)"
+
+      - name: Бот
+        run: python keepalive.py

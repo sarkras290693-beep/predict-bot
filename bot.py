@@ -1,0 +1,1095 @@
+"""Telegram-бот live-прогнозов.
+
+Хоккей (NHL, КХЛ): прогнозы на каждый период — 1-й, 2-й, 3-й и овертайм.
+Баскетбол (NBA, WNBA, NCAA, G-Лига, NBL, FIBA): прогнозы на каждую четверть.
+Футбол (62 лиги): прогнозы на 1-й или 2-й тайм.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+import aiohttp
+from telegram import BotCommand, Update
+from telegram.error import Forbidden, TelegramError
+from telegram.ext import Application, CommandHandler, ContextTypes
+
+import config
+from predictor import (
+    QuarterForecast,
+    SegmentForecast,
+    forecast_basketball_period,
+    forecast_hockey_period,
+    forecast_soccer_half,
+    pct,
+)
+from sources_espn import (
+    STANDINGS,
+    Game,
+    fetch_basketball_games,
+    fetch_nhl_games,
+    fetch_nhl_summary,
+    fetch_soccer_games,
+    fetch_soccer_summary,
+)
+from sources_khl import KhlClient
+from sources_max import MaxPublisher
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("livepred")
+
+SENT_TTL = 48 * 3600
+DISCLAIMER = "_Модель: силы команд из таблиц + темп матча. Не гарантия — ставки на свой риск._"
+
+
+# ---------------------------------------------------------------------------
+# Состояние
+# ---------------------------------------------------------------------------
+
+def _load_json(path: Path, default):
+    try:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        log.warning("не удалось прочитать %s", path)
+    return default
+
+
+def _save_json(path: Path, data) -> None:
+    try:
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        log.warning("не удалось сохранить %s", path)
+
+
+class BotState:
+    def __init__(self) -> None:
+        self.subscribers: set[int] = set(
+            _load_json(config.DATA_DIR / "subscribers.json", [])
+        )
+        self.sent: dict[str, float] = _load_json(config.DATA_DIR / "sent.json", {})
+        # счёт по периодам: game_id -> {"1": [h, a], ...}
+        self.period_cache: dict[str, dict[str, list[int]]] = _load_json(
+            config.DATA_DIR / "periods.json", {}
+        )
+        self.periods_total: dict[str, tuple[int, int]] = {}   # под какой общий счёт кэш
+        self.period_seen: dict[str, tuple[int, float]] = {}   # (период, время 1-го наблюдения)
+        self.goals_seen: dict[tuple[str, int], tuple[int, int]] = {}  # (голы в периоде)
+        self.prev_score: dict[str, tuple[int, int]] = {}
+        self.lock = asyncio.Lock()
+        self.last_games: list[Game] = []
+        self.khl_table: dict[str, tuple[float, float, int]] = {}
+        self.khl_table_ts: float = 0.0
+        self.last_scan: float = time.time()
+
+    def mark(self, key: str) -> bool:
+        """Возвращает True, если ключ новый (и запоминает его)."""
+        now = time.time()
+        # вычистить протухшие
+        if len(self.sent) > 500:
+            self.sent = {k: v for k, v in self.sent.items() if now - v < SENT_TTL}
+        if key in self.sent:
+            return False
+        self.sent[key] = now
+        _save_json(config.DATA_DIR / "sent.json", self.sent)
+        return True
+
+    def save_subs(self) -> None:
+        _save_json(config.DATA_DIR / "subscribers.json", sorted(self.subscribers))
+
+    def cache_periods(self, gid: str, periods: dict[int, tuple[int, int]],
+                      total: tuple[int, int]) -> None:
+        self.period_cache[gid] = {str(k): [int(v[0]), int(v[1])] for k, v in periods.items()}
+        self.periods_total[gid] = total
+        if len(self.period_cache) > 400:
+            self.period_cache = dict(list(self.period_cache.items())[-200:])
+        _save_json(config.DATA_DIR / "periods.json", self.period_cache)
+
+    def get_periods(self, gid: str) -> dict[int, tuple[int, int]]:
+        raw = self.period_cache.get(gid) or {}
+        return {int(k): (int(v[0]), int(v[1])) for k, v in raw.items()}
+
+
+# ---------------------------------------------------------------------------
+# Рассылка
+# ---------------------------------------------------------------------------
+
+async def broadcast(app: Application, text: str) -> None:
+    """Отправить прогноз: в канал (если настроен) и личным подписчикам."""
+    state: BotState = app.bot_data["state"]
+
+    # 1) Канал
+    if config.CHANNEL:
+        try:
+            await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
+        except TelegramError as e:
+            log.warning("канал %s: %s — добавьте бота администратором с правом публикации",
+                        config.CHANNEL, e)
+
+    # 2) Мессенджер MAX (если настроен)
+    max_pub: Optional[MaxPublisher] = app.bot_data.get("max")
+    if max_pub is not None and max_pub.configured:
+        try:
+            sent_n = await max_pub.broadcast(text)
+            if sent_n:
+                log.debug("MAX: отправлено в %d чат(ов)", sent_n)
+        except Exception as e:
+            log.warning("MAX: %s", e)
+
+    # 3) Личные подписчики (если не включён режим «только канал»)
+    if config.CHANNEL_ONLY:
+        return
+    for chat_id in list(state.subscribers):
+        try:
+            await app.bot.send_message(chat_id, text, parse_mode="Markdown")
+        except Forbidden:
+            state.subscribers.discard(chat_id)
+            state.save_subs()
+        except TelegramError as e:
+            log.warning("send %s: %s", chat_id, e)
+
+
+# ---------------------------------------------------------------------------
+# Форматирование
+# ---------------------------------------------------------------------------
+
+def _period_forms(period: int, sport: str = "hockey", periods: int = 4) -> tuple[str, str, str]:
+    """(на что, в чём, родительный): («3-ю четверть», «3-й четверти», «3-й четверти»)."""
+    if sport == "basketball":
+        if period > periods:
+            n = period - periods
+            if n == 1:
+                return "овертайм", "овертайме", "овертайма"
+            return f"{n}-й овертайм", f"{n}-м овертайме", f"{n}-го овертайма"
+        if periods == 2:
+            if period == 1:
+                return "1-ю половину", "1-й половине", "1-й половины"
+            return "2-ю половину", "2-й половине", "2-й половины"
+        return f"{period}-ю четверть", f"{period}-й четверти", f"{period}-й четверти"
+    if period >= 4:
+        return "овертайм", "овертайме", "овертайма"
+    return f"{period}-й период", f"{period}-м периоде", f"{period}-го периода"
+
+
+def _period_nom(period: int, sport: str = "hockey", periods: int = 4) -> str:
+    """Именительный падеж: «3-я четверть», «2-й период», «овертайм»."""
+    if sport == "basketball":
+        if period > periods:
+            n = period - periods
+            return "овертайм" if n == 1 else f"{n}-й овертайм"
+        if periods == 2:
+            return "1-я половина" if period == 1 else "2-я половина"
+        return f"{period}-я четверть"
+    return "овертайм" if period >= 4 else f"{period}-й период"
+
+
+def _by_periods_line(periods: dict[int, tuple[int, int]], sport: str, n: int) -> str:
+    if not periods:
+        return ""
+    parts = []
+    for p in range(1, n + 1):
+        v = periods.get(p)
+        parts.append(f"{v[0]}:{v[1]}" if v else "–")
+    label = "По четвертям" if sport == "basketball" else "По периодам"
+    return f"{label}: " + " · ".join(parts)
+
+
+def _confidence_word(p: float) -> str:
+    if p >= 0.75:
+        return "высокая"
+    if p >= 0.65:
+        return "средняя"
+    return "низкая"
+
+
+def _odds(p: float) -> str:
+    if p <= 0.02:
+        return "—"
+    return f"{1.0 / p:.2f}"
+
+
+def _pick(cands: list[tuple[str, float, str]]) -> tuple[str, float, str]:
+    """Главный прогноз: самый вероятный рынок из «разумного» диапазона 50–97%."""
+    good = [c for c in cands if 0.5 <= c[1] <= 0.85]
+    if not good:
+        return "", 0.0, ""
+    return max(good, key=lambda x: x[1])
+
+
+def _pick_block(pick: str, p: float, short: str,
+                alts: list[tuple[str, float, str]]) -> list[str]:
+    if not pick:
+        best = sorted(alts, key=lambda x: -x[1])[:2]
+        lines = ["", "🎯 *БЕРЁМ: пропуск*",
+                 "Явного перевеса нет — этот отрезок лучше не ставить."]
+        if best:
+            lines.append("• Если всё же играть: " + " · ".join(
+                f"{l} — {pct(pp)} (кф ~{_odds(pp)})" for l, pp, _ in best))
+        return lines
+    head = f"*Ставка: {short}* · " if short else ""
+    lines = ["", f"🎯 *БЕРЁМ: {pick}*",
+             f"{head}{pct(p)} · кф ~{_odds(p)} · уверенность: {_confidence_word(p)}"]
+    alt_txt = [f"{l} — {pct(pp)}" for l, pp, _ in alts if pp >= 0.35][:2]
+    if alt_txt:
+        lines.append("• Ещё варианты: " + " · ".join(alt_txt))
+    return lines
+
+
+def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
+                        periods: dict[int, tuple[int, int]]) -> str:
+    nom = _period_nom(period, "hockey")
+    na, prep, gen = _period_forms(period, "hockey")
+    gp = periods.get(period, (0, 0))
+    lines = [f"🏒 *{g.league_ru}* · {nom}",
+             f"{g.home} — {g.away} ({g.score_str})"]
+    pl = _by_periods_line(periods, "hockey", 3)
+    if pl:
+        lines.append(pl)
+    if f.note:
+        lines.append(f"_{f.note}_")
+    elif g.clock:
+        extra = f" · в периоде {gp[0]}:{gp[1]}" if sum(gp) else ""
+        lines.append(f"Сейчас: {g.clock} до конца {gen}{extra}")
+
+    r = max(0.0, f.exp_remaining)
+    p_any = (1 - math.exp(-r)) if f.scored else f.p_any_goal
+    if f.scored:
+        total_label = f"тотал {gen} больше {f.scored + 1.5:.1f}"
+        p_total = 1 - math.exp(-r) * (1 + r)
+    else:
+        total_label = f"тотал {gen} больше 1.5"
+        p_total = f.p_over_1_5
+    goal_label = f"ещё гол до конца {gen}" if f.scored else f"гол в {prep}"
+
+    cands = [
+        (total_label, p_total, f"ТБ {f.scored + 1.5:.1f}" if f.scored else "ТБ 1.5"),
+        (goal_label, p_any, ""),
+        ("забьёт каждая команда", f.p_btts, "ОЗ"),
+        ("гол в ближ. 5 мин", f.p_goal_next_5, ""),
+    ]
+    pick, p_pick, short = _pick(cands)
+    alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
+
+    lines += _pick_block(pick, p_pick, short, alts)
+    calc = ["", "📊 *Расчёт*"]
+    if f.scored:
+        calc.append(f"• Ждём голов за остаток {gen}: ~{f.exp_remaining:.2f} "
+                    f"(в периоде уже {f.scored})")
+        calc.append(f"• Ещё гол до конца {gen}: {pct(p_any)}")
+    else:
+        calc.append(f"• Ждём голов в {prep}: {f.exp_goals:.2f}")
+        calc.append(f"• Гол в {prep}: {pct(p_any)}")
+        calc.append(f"• Тотал > 1.5: {pct(p_total)}")
+    calc += [
+        f"• Забьёт каждая команда: {pct(f.p_btts)}",
+        f"• Гол в ближ. 5 мин: {pct(f.p_goal_next_5)} · 10 мин: {pct(f.p_goal_next_10)}",
+        "",
+        DISCLAIMER,
+    ]
+    lines += calc
+    return "\n".join(lines)
+
+
+def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
+                             goals_in_period: tuple[int, int]) -> str:
+    na, prep, gen = _period_forms(period, "hockey")
+    r = max(0.0, f.exp_remaining)
+    p_any = 1 - math.exp(-r)
+    scored = goals_in_period[0] + goals_in_period[1]
+    total_label = f"тотал {gen} больше {scored + 1.5:.1f}"
+    p_total = 1 - math.exp(-r) * (1 + r)
+    cands = [
+        (total_label, p_total, f"ТБ {scored + 1.5:.1f}"),
+        (f"ещё гол до конца {gen}", p_any, ""),
+        ("забьёт каждая команда", f.p_btts, "ОЗ"),
+    ]
+    pick, p_pick, short = _pick(cands)
+    alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
+    return "\n".join([
+        f"🏒 *{g.league_ru}* · гол в {gen}!",
+        f"{g.home} — {g.away} {g.score_str} (в периоде {goals_in_period[0]}:{goals_in_period[1]})",
+        *_pick_block(pick, p_pick, short, alts),
+        "",
+        f"• Ещё гол: {pct(p_any)} · ждём ещё ~{f.exp_remaining:.2f}",
+        f"• Тотал {gen} > {scored + 1.5:.1f}: {pct(p_total)}",
+        f"• Гол в ближ. 5 мин: {pct(f.p_goal_next_5)} · 10 мин: {pct(f.p_goal_next_10)}",
+    ])
+
+
+def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
+                     update: bool = False) -> str:
+    nom = _period_nom(period, "basketball", periods)
+    na, prep, gen = _period_forms(period, "basketball", periods)
+    head = "обновление" if update else "прогноз"
+    lines = [f"🏀 *{g.league_ru}* · {head} · {nom}",
+             f"{g.home} — {g.away} ({g.score_str})"]
+    pl = _by_periods_line(g.ref.get("period_scores") or {}, "basketball", min(periods, 4))
+    if pl:
+        lines.append(pl)
+    if f.note:
+        lines.append(f"_{f.note}_")
+    elif g.clock:
+        lines.append(f"Сейчас: {g.clock} до конца {gen}")
+
+    ps = g.ref.get("period_scores") or {}
+    pts = ps.get(period) or (0, 0)
+    if f.scored:
+        exp_line = (f"• Ждём очков в {prep}: {f.exp_points:.0f} "
+                    f"(хозяева {f.home_exp:.0f} / гости {f.away_exp:.0f}; "
+                    f"уже {pts[0]}:{pts[1]} + ~{f.exp_remaining:.0f})")
+    else:
+        exp_line = (f"• Ждём очков в {prep}: {f.exp_points:.0f} "
+                    f"(хозяева {f.home_exp:.0f} / гости {f.away_exp:.0f})")
+
+    # «кто больше» — это счёт САМОЙ четверти (не исход матча!), пишем это явно
+    if f.p_home_more >= f.p_away_more:
+        winner_label = f"{g.home} больше очков, чем {g.away}, в {prep} (счёт четверти, не матча)"
+        p_winner = f.p_home_more
+    else:
+        winner_label = f"{g.away} больше очков, чем {g.home}, в {prep} (счёт четверти, не матча)"
+        p_winner = f.p_away_more
+    total_label = f"тотал {gen} больше {f.line_low:.1f} (обе команды вместе)"
+    both_label = f"обе команды наберут {f.team_line:.0f}+ в {prep}"
+    home_it = f"индивидуальный тотал {g.home} больше {f.home_line:.1f} в {prep}"
+    away_it = f"индивидуальный тотал {g.away} больше {f.away_line:.1f} в {prep}"
+
+    cands = [
+        (total_label, f.p_over_low, f"ТБ {f.line_low:.1f} (сумма двух)"),
+        (home_it, f.p_home_over, f"ИТБ {g.home} {f.home_line:.1f}"),
+        (away_it, f.p_away_over, f"ИТБ {g.away} {f.away_line:.1f}"),
+        (winner_label, p_winner, ""),
+        (both_label, f.p_both_min, ""),
+    ]
+    pick, p_pick, short = _pick(cands)
+    alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
+
+    lines += _pick_block(pick, p_pick, short, alts)
+    clock = g.clock or ""
+    window_label = (f"Очки за остаток ({clock})" if f.remaining_min < 5.0 and clock
+                    else "Очки в ближ. 5 мин")
+    lines += [
+        "", "📊 *Расчёт*",
+        exp_line,
+        f"• Тотал > {f.line_low:.1f}: {pct(f.p_over_low)} · > {f.line_high:.1f}: {pct(f.p_over_high)}",
+        f"• Каждая команда наберёт {f.team_line:.0f}+: {pct(f.p_both_min)}",
+        f"• {g.home}: ждём {f.home_exp:.0f}, ИТБ {f.home_line:.1f} — {pct(f.p_home_over)}",
+        f"• {g.away}: ждём {f.away_exp:.0f}, ИТБ {f.away_line:.1f} — {pct(f.p_away_over)}",
+        f"• Кто больше в {prep} (счёт четверти): {g.home} {pct(f.p_home_more)} / {g.away} {pct(f.p_away_more)}",
+        f"• {window_label}: ~{f.exp_next_5:.0f} · P(≥{f.next_5_line:.0f}): {pct(f.p_next_5_over)}",
+        "",
+        DISCLAIMER,
+    ]
+    return "\n".join(lines)
+
+
+def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float) -> str:
+    h = "1-й" if half == 1 else "2-й"
+    h_prep = "1-м" if half == 1 else "2-м"
+    lines = [f"⚽ *{g.league_ru}* · {h} тайм",
+             f"{g.home} — {g.away} ({g.score_str})"]
+    if g.clock:
+        lines.append(f"Сейчас: {g.clock}")
+    elif elapsed:
+        lines.append(f"Сейчас: {int(elapsed)}'")
+
+    p_any_rem = 1 - math.exp(-max(0.0, f.exp_remaining))
+    total_label = f"тотал {h_prep} тайме больше 1.5"
+    goal_label = f"ещё гол до конца тайма" if f.scored else f"гол в {h_prep} тайме"
+    cands = [
+        (total_label, f.p_over_1_5, "ТБ 1.5"),
+        (goal_label, p_any_rem, ""),
+        ("забьёт каждая команда", f.p_btts, "ОЗ"),
+        ("гол в ближ. 10 мин", f.p_goal_next_10, ""),
+    ]
+    pick, p_pick, short = _pick(cands)
+    alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
+
+    lines += _pick_block(pick, p_pick, short, alts)
+    lines += [
+        "", "📊 *Расчёт*",
+        f"• Ждём голов в {h_prep} тайме: {f.exp_goals:.2f}",
+        f"• Гол в тайме: {pct(f.p_any_goal)}",
+        f"• Тотал тайма > 1.5: {pct(f.p_over_1_5)}",
+        f"• Забьёт каждая команда: {pct(f.p_btts)}",
+        f"• Гол в ближ. 5 мин: {pct(f.p_goal_next_5)} · 10 мин: {pct(f.p_goal_next_10)}",
+        "",
+        DISCLAIMER,
+    ]
+    return "\n".join(lines)
+
+
+def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
+    h = "1-й" if half == 1 else "2-й"
+    p_any_rem = 1 - math.exp(-max(0.0, f.exp_remaining))
+    total_label = f"тотал {h} тайма больше {f.scored + 1.5:.1f}"
+    cands = [(total_label, f.p_over_1_5, f"ТБ {f.scored + 1.5:.1f}"),
+             ("ещё гол до конца тайма", p_any_rem, ""),
+             ("забьёт каждая команда", f.p_btts, "ОЗ")]
+    pick, p_pick, short = _pick(cands)
+    alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
+    return "\n".join([
+        f"⚽ *{g.league_ru}* · гол в {h} тайме!",
+        f"{g.home} — {g.away} {g.score_str}",
+        *_pick_block(pick, p_pick, short, alts),
+        "",
+        f"• Ждём ещё голов: ~{f.exp_remaining:.2f}",
+        f"• Ещё гол: {pct(p_any_rem)}",
+        f"• Гол в ближ. 5 мин: {pct(f.p_goal_next_5)} · 10 мин: {pct(f.p_goal_next_10)}",
+    ])
+
+
+# ---------------------------------------------------------------------------
+# Прогнозы: сбор данных
+# ---------------------------------------------------------------------------
+
+def _period_remaining_secs(g: Game) -> Optional[int]:
+    """Секунды до конца периода из часов вида «12:34» (ESPN отдаёт остаток)."""
+    clock = (g.clock or "").strip()
+    if ":" in clock:
+        try:
+            mm, ss = clock.split(":", 1)
+            return int(mm) * 60 + int(ss)
+        except ValueError:
+            return None
+    return None
+
+
+def _period_elapsed(g: Game, period: int, period_minutes: float, state: BotState) -> float:
+    """Сколько минут периода прошло: по часам, иначе по стенным часам (КХЛ)."""
+    rem = _period_remaining_secs(g)
+    if rem is not None and 0 <= rem <= period_minutes * 60 + 60:
+        return max(0.0, min(period_minutes, period_minutes - rem / 60.0))
+    now = time.time()
+    seen = state.period_seen.get(g.id)
+    if not seen or seen[0] != period:
+        state.period_seen[g.id] = (period, now)
+        return 0.0
+    return min(period_minutes, max(0.0, (now - seen[1]) / 60.0))
+
+
+async def _hockey_period_scores(app: Application, g: Game) -> dict[int, tuple[int, int]]:
+    """Голы по периодам: из scoreboard (linescores), сводки ESPN или API КХЛ."""
+    state: BotState = app.bot_data["state"]
+    session: aiohttp.ClientSession = app.bot_data["http"]
+    cur = (g.home_score or 0, g.away_score or 0)
+    cached = state.get_periods(g.id)
+    if cached and state.periods_total.get(g.id) == cur:
+        return cached
+
+    periods: dict[int, tuple[int, int]] = {}
+    ref_ps = g.ref.get("period_scores") or {}
+    if ref_ps:
+        periods = {int(k): (int(v[0]), int(v[1])) for k, v in ref_ps.items()}
+    elif g.source == "espn":
+        try:
+            summ = await fetch_nhl_summary(session, g.ref["event_id"])
+            raw = summ.get("periods") or {}
+            periods = {int(k): v for k, v in raw.items() if sum(v) > 0 or int(k) <= (g.period or 3)}
+        except Exception as e:
+            log.warning("nhl summary %s: %s", g.id, e)
+    else:
+        try:
+            ps = await khl_client(app).period_scores(g.ref["game_id"], g.ref["tournament"])
+            periods = {int(k): v for k, v in ps.items()}
+        except Exception as e:
+            log.warning("khl period_scores %s: %s", g.id, e)
+
+    state.cache_periods(g.id, periods, cur)
+    return periods
+
+
+def _hockey_forecast(app: Application, g: Game, period: int, elapsed: float,
+                     periods: dict[int, tuple[int, int]]) -> SegmentForecast:
+    state: BotState = app.bot_data["state"]
+    if g.source == "espn":
+        h = STANDINGS.hockey(g.ref.get("home_id", ""))
+        a = STANDINGS.hockey(g.ref.get("away_id", ""))
+        league_avg = config.NHL_AVG_TOTAL
+    else:
+        h = state.khl_table.get(str(g.ref.get("home_cid", "")))
+        a = state.khl_table.get(str(g.ref.get("away_cid", "")))
+        league_avg = config.KHL_AVG_TOTAL
+
+    return forecast_hockey_period(
+        h[0] if h else None, h[1] if h else None, h[2] if h else 0,
+        a[0] if a else None, a[1] if a else None, a[2] if a else 0,
+        league_avg_total=league_avg,
+        period=period,
+        goals_in_period=periods.get(period, (0, 0)),
+        current_score=(g.home_score or 0, g.away_score or 0),
+        minutes_elapsed_in_period=elapsed,
+    )
+
+
+def _basketball_forecast(app: Application, g: Game, period: int, elapsed: float) -> QuarterForecast:
+    lg = g.ref.get("league_key", "")
+    h = STANDINGS.basketball(lg, g.ref.get("home_id", ""))
+    a = STANDINGS.basketball(lg, g.ref.get("away_id", ""))
+    periods = int(g.ref.get("periods") or 4)
+    pm = float(g.ref.get("period_minutes") or 12.0) if period <= periods else 5.0
+    ps = g.ref.get("period_scores") or {}
+    pts = ps.get(period) or (0, 0)
+
+    return forecast_basketball_period(
+        h[0] if h else None, h[1] if h else None, h[2] if h else 0,
+        a[0] if a else None, a[1] if a else None, a[2] if a else 0,
+        league_avg_total=float(g.ref.get("avg_total") or 200.0),
+        periods=periods,
+        period=period,
+        points_in_period=(int(pts[0]), int(pts[1])),
+        current_score=(g.home_score or 0, g.away_score or 0),
+        minutes_elapsed_in_period=elapsed,
+        period_minutes=pm,
+    )
+
+
+def _soccer_elapsed(g: Game, half: int) -> float:
+    secs = g.ref.get("clock_secs")
+    if secs:
+        match_min = float(secs) / 60.0
+        return max(0.0, match_min if half == 1 else match_min - 45.0)
+    # displayClock вида "23'" / "67'"
+    digits = ""
+    for ch in g.clock or "":
+        if ch.isdigit():
+            digits += ch
+        elif digits:
+            break
+    if digits:
+        match_min = float(int(digits))
+        return max(0.0, match_min if half == 1 else match_min - 45.0)
+    return 0.0
+
+
+async def _soccer_half_forecast(app: Application, g: Game, half: int) -> tuple[Optional[SegmentForecast], float]:
+    state: BotState = app.bot_data["state"]
+    session: aiohttp.ClientSession = app.bot_data["http"]
+    elapsed = _soccer_elapsed(g, half)
+    goals_h1 = (0, 0)  # голы хозяев/гостей в текущем тайме
+    try:
+        summ = await fetch_soccer_summary(session, g.ref["league_key"], g.ref["event_id"])
+        for gl in summ["goals"]:
+            m = gl.get("minute")
+            if m is None:
+                continue
+            gl_half = 1 if m <= 45 else 2
+            if gl_half != half:
+                continue
+            if half == 1 and m > 45:
+                continue
+            if gl.get("team") == g.home:
+                goals_h1 = (goals_h1[0] + 1, goals_h1[1])
+            elif gl.get("team") == g.away:
+                goals_h1 = (goals_h1[0], goals_h1[1] + 1)
+    except Exception as e:
+        log.warning("soccer summary %s: %s", g.id, e)
+
+    if g.source == "espn":
+        h = STANDINGS.soccer(g.ref.get("league_key", ""), g.ref.get("home_id", ""))
+        a = STANDINGS.soccer(g.ref.get("league_key", ""), g.ref.get("away_id", ""))
+    else:
+        h = a = None
+    avg_total = float(g.ref.get("avg_total") or 2.8)
+
+    f = forecast_soccer_half(
+        h[0] if h else None, h[1] if h else None, h[2] if h else 0,
+        a[0] if a else None, a[1] if a else None, a[2] if a else 0,
+        avg_total=avg_total,
+        half=half,
+        goals_in_half=goals_h1,
+        minutes_elapsed=elapsed,
+        match_score=(g.home_score or 0, g.away_score or 0),
+    )
+    return f, elapsed
+
+
+def khl_client(app: Application) -> KhlClient:
+    return app.bot_data["khl"]
+
+
+# ---------------------------------------------------------------------------
+# Обработка матчей
+# ---------------------------------------------------------------------------
+
+async def handle_hockey(app: Application, g: Game) -> None:
+    """Хоккей в лайве: прогноз на каждый период (1, 2, 3, овертайм)."""
+    if g.state != "live":
+        return
+    state: BotState = app.bot_data["state"]
+    period = g.period or 1
+    if period > 4:
+        period = 4
+    pm = config.PERIOD_MINUTES if period <= 3 else config.OT_MINUTES
+    periods = await _hockey_period_scores(app, g)
+    elapsed = _period_elapsed(g, period, pm, state)
+    goals_in_period = periods.get(period, (0, 0))
+    rem = _period_remaining_secs(g)
+    if rem is not None and rem <= 0:
+        return  # период закончился / перерыв — карточку не публикуем, ждём следующий
+
+    # 1) вход в период -> прогноз на этот период
+    if state.mark(f"{g.id}:p{period}"):
+        if rem is not None and rem < 180 and elapsed > 2.0:
+            log.info("хоккей %s: пропуск догоняющей карточки (%s до конца)", g.id, g.clock)
+            return
+        f = _hockey_forecast(app, g, period, elapsed, periods)
+        if f:
+            await broadcast(app, _hockey_period_text(g, f, period, periods))
+        state.goals_seen[(g.id, period)] = goals_in_period
+        return
+
+    # 2) шайба в текущем периоде -> короткое обновление
+    prev = state.goals_seen.get((g.id, period))
+    state.goals_seen[(g.id, period)] = goals_in_period
+    if prev is None or sum(goals_in_period) <= sum(prev):
+        return
+    f = _hockey_forecast(app, g, period, elapsed, periods)
+    if f:
+        await broadcast(app, _hockey_period_goal_text(g, f, period, goals_in_period))
+
+
+async def handle_basketball(app: Application, g: Game) -> None:
+    """Баскетбол в лайве: прогноз на каждую четверть + обновление в середине."""
+    if g.state != "live":
+        return
+    state: BotState = app.bot_data["state"]
+    periods = int(g.ref.get("periods") or 4)
+    period = g.period or 1
+    if period > periods + 3:
+        period = periods + 3
+    pm = float(g.ref.get("period_minutes") or 12.0) if period <= periods else 5.0
+    rem = _period_remaining_secs(g)
+    elapsed = (max(0.0, pm - rem / 60.0) if rem is not None
+               else _period_elapsed(g, period, pm, state))
+
+    if rem is not None and rem <= 0:
+        return  # период закончился / перерыв — ждём следующую четверть
+
+    # 1) вход в период -> прогноз
+    if state.mark(f"{g.id}:q{period}"):
+        if rem is not None and rem < 180 and elapsed > 3.0:
+            log.info("баскетбол %s: пропуск догоняющей карточки (%s до конца)", g.id, g.clock)
+            return
+        f = _basketball_forecast(app, g, period, elapsed)
+        if f:
+            await broadcast(app, _basketball_text(g, f, period, periods))
+        return
+
+    # 2) середина периода -> одно обновление
+    if rem is not None and 0 < rem <= pm * 60 / 2 and state.mark(f"{g.id}:q{period}:mid"):
+        f = _basketball_forecast(app, g, period, elapsed)
+        if f:
+            await broadcast(app, _basketball_text(g, f, period, periods, update=True))
+
+
+async def handle_soccer(app: Application, g: Game) -> None:
+    if g.state != "live":
+        return
+    state: BotState = app.bot_data["state"]
+
+    half = g.period
+    if half not in (1, 2):
+        # вывести из часов
+        secs = g.ref.get("clock_secs")
+        if secs:
+            half = 1 if float(secs) / 60.0 <= 45 else 2
+        else:
+            digits = ""
+            for ch in g.clock or "":
+                if ch.isdigit():
+                    digits += ch
+                elif digits:
+                    break
+            if not digits:
+                return
+            half = 1 if int(digits) <= 45 else 2
+
+    entry_key = f"{g.id}:h{half}"
+    elapsed = _soccer_elapsed(g, half)
+
+    if state.mark(entry_key) and elapsed < 42:
+        f, elapsed = await _soccer_half_forecast(app, g, half)
+        if f:
+            await broadcast(app, _soccer_half_text(g, f, half, elapsed))
+
+    # гол в текущем тайме -> обновление
+    cur = (g.home_score or 0, g.away_score or 0)
+    prev = state.prev_score.get(g.id)
+    state.prev_score[g.id] = cur
+    if prev is not None and cur != prev:
+        if state.mark(f"{g.id}:h{half}:g:{cur[0]}:{cur[1]}"):
+            f, _ = await _soccer_half_forecast(app, g, half)
+            if f:
+                await broadcast(app, _soccer_goal_text(g, f, half))
+
+
+# ---------------------------------------------------------------------------
+# Цикл сканирования
+# ---------------------------------------------------------------------------
+
+async def scan(app: Application) -> None:
+    state: BotState = app.bot_data["state"]
+    if state.lock.locked():
+        return
+    # сторожевой таймер: если процесс/сервер «спал», сигналы за это время потеряны
+    now_ts = time.time()
+    gap = now_ts - state.last_scan
+    state.last_scan = now_ts
+    if gap > 150:
+        log.warning("пауза в работе %.0f мин — сканы не шли, события за это время пропущены", gap / 60)
+    async with state.lock:
+        session: aiohttp.ClientSession = app.bot_data["http"]
+        khl = khl_client(app)
+
+        if not STANDINGS.fresh():
+            try:
+                await STANDINGS.refresh(session)
+                nh, ns, nb = STANDINGS.counts()
+                log.info("таблицы обновлены: NHL %d, футбольных лиг %d, баскетбольных лиг %d", nh, ns, nb)
+            except Exception as e:
+                log.warning("standings: %s", e)
+
+        # КХЛ: таблица раз в 12ч
+        if time.time() - state.khl_table_ts > config.STANDINGS_TTL:
+            try:
+                state.khl_table = await khl.standings()
+                state.khl_table_ts = time.time()
+                log.info("таблица КХЛ: %d команд", len(state.khl_table))
+            except Exception as e:
+                log.warning("khl standings: %s", e)
+
+        games: list[Game] = []
+
+        sem = asyncio.Semaphore(config.LEAGUE_CONCURRENCY)
+
+        async def _fetch_league(lg: str, meta: dict) -> list[Game]:
+            async with sem:
+                try:
+                    return await fetch_soccer_games(session, lg, meta["name"], meta["avg_total"])
+                except Exception as e:
+                    log.warning("soccer %s: %s", lg, e)
+                    return []
+
+        async def _fetch_basketball(lg: str, meta: dict) -> list[Game]:
+            async with sem:
+                try:
+                    return await fetch_basketball_games(session, lg, meta["name"], meta)
+                except Exception as e:
+                    log.warning("basketball %s: %s", lg, e)
+                    return []
+
+        # NHL + все футбольные и баскетбольные лиги параллельно
+        tasks = [fetch_nhl_games(session)]
+        tasks += [_fetch_league(lg, meta) for lg, meta in config.SOCCER_LEAGUES.items()]
+        tasks += [_fetch_basketball(lg, meta) for lg, meta in config.BASKETBALL_LEAGUES.items()]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for r in results:
+            if isinstance(r, Exception):
+                log.warning("fetch: %s", r)
+            elif isinstance(r, list):
+                games += r
+
+        # КХЛ — отдельно (нужен sessid, не больше 1 запроса/сек)
+        try:
+            games += await khl.calendar_today()
+        except Exception as e:
+            log.warning("khl calendar: %s", e)
+
+        state.last_games = games
+        log.info("скан: %d матчей, живых %d", len(games), sum(1 for g in games if g.state == "live"))
+
+        for g in games:
+            try:
+                if g.sport == "hockey":
+                    await handle_hockey(app, g)
+                elif g.sport == "basketball":
+                    await handle_basketball(app, g)
+                else:
+                    await handle_soccer(app, g)
+            except Exception:
+                log.exception("handle %s", g.id)
+
+
+# ---------------------------------------------------------------------------
+# Команды
+# ---------------------------------------------------------------------------
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    state: BotState = context.application.bot_data["state"]
+    if update.effective_chat:
+        state.subscribers.add(update.effective_chat.id)
+        state.save_subs()
+    await update.message.reply_text(
+        "Привет! Я живые прогнозы на голы и очки.\n\n"
+        "🏒 Хоккей (NHL, КХЛ): прогноз на *каждый период* — 1-й, 2-й, 3-й и овертайм.\n"
+        "🏀 Баскетбол (NBA, WNBA, NCAA, G-Лига, NBL, FIBA): прогноз на *каждую четверть*.\n"
+        "⚽ Футбол (62 лиги): прогноз на 1-й и 2-й таймы.\n\n"
+        "По каждому отрезку: тотал, «забьёт каждая / обе наберут», вероятность гола "
+        "(очков) в ближайшие 5 и 10 минут.\n\n"
+        "Команды:\n"
+        "/games — текущие матчи\n"
+        "/predict — прогнозы по живым матчам\n"
+        "/stop — отключить уведомления\n\n"
+        + DISCLAIMER.replace("_", ""),
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    state: BotState = context.application.bot_data["state"]
+    if update.effective_chat:
+        state.subscribers.discard(update.effective_chat.id)
+        state.save_subs()
+    await update.message.reply_text("Уведомления отключены. /start — снова включить.")
+
+
+def _game_line(g: Game) -> str:
+    icon = {"hockey": "🏒", "basketball": "🏀"}.get(g.sport, "⚽")
+    if g.state == "live":
+        when = g.clock or "live"
+        if g.sport == "soccer" and g.period in (1, 2):
+            when = f"тайм {g.period}" + (f", {g.clock}" if g.clock else "")
+        elif g.sport == "hockey" and g.period:
+            label = "овертайм" if g.period >= 4 else f"период {g.period}"
+            when = label + (f", {g.clock}" if g.clock else "")
+        elif g.sport == "basketball" and g.period:
+            pn = int(g.ref.get("periods") or 4)
+            if g.period > pn:
+                label = "овертайм"
+            elif pn == 2:
+                label = f"половина {g.period}"
+            else:
+                label = f"четверть {g.period}"
+            when = label + (f", {g.clock}" if g.clock else "")
+        return f"{icon} {g.league_ru}: {g.home} — {g.away} {g.score_str} · {when}"
+    detail = g.status_text or ""
+    return f"{icon} {g.league_ru}: {g.home} — {g.away} · {detail}"
+
+
+async def cmd_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    state: BotState = context.application.bot_data["state"]
+    games = state.last_games
+    if not games:
+        await update.message.reply_text("Данные ещё не загружены, подождите пару секунд.")
+        return
+    live = [g for g in games if g.state == "live"]
+    pre = [g for g in games if g.state == "pre"][:8]
+    post = [g for g in games if g.state == "post"][:6]
+    lines = ["*Живые матчи:*"] if live else ["*Живых матчей сейчас нет.*"]
+    lines += [_game_line(g) for g in live]
+    if pre:
+        lines.append("\n*Скоро:*")
+        lines += [_game_line(g) for g in pre]
+    if post:
+        lines.append("\n*Завершённые:*")
+        lines += [_game_line(g) for g in post]
+    text = "\n".join(lines)
+    await update.message.reply_text(text[:4000], parse_mode="Markdown")
+
+
+async def cmd_predict(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    app = context.application
+    state: BotState = app.bot_data["state"]
+    live = [g for g in state.last_games if g.state == "live"]
+    if not live:
+        await update.message.reply_text(
+            "Сейчас нет живых матчей. Загляните позже или посмотрите /games."
+        )
+        return
+    chunks: list[str] = []
+    for g in live:
+        try:
+            if g.sport == "hockey":
+                period = min(g.period or 1, 4)
+                pm = config.PERIOD_MINUTES if period <= 3 else config.OT_MINUTES
+                periods = await _hockey_period_scores(app, g)
+                elapsed = _period_elapsed(g, period, pm, state)
+                f = _hockey_forecast(app, g, period, elapsed, periods)
+                chunks.append(_hockey_period_text(g, f, period, periods))
+            elif g.sport == "basketball":
+                periods_n = int(g.ref.get("periods") or 4)
+                period = min(g.period or 1, periods_n + 3)
+                pm = float(g.ref.get("period_minutes") or 12.0) if period <= periods_n else 5.0
+                rem = _period_remaining_secs(g)
+                elapsed = (max(0.0, pm - rem / 60.0) if rem is not None
+                           else _period_elapsed(g, period, pm, state))
+                f = _basketball_forecast(app, g, period, elapsed)
+                chunks.append(_basketball_text(g, f, period, periods_n))
+            else:
+                half = g.period if g.period in (1, 2) else 1
+                f, elapsed = await _soccer_half_forecast(app, g, half)
+                if f:
+                    chunks.append(_soccer_half_text(g, f, half, elapsed))
+        except Exception as e:
+            log.exception("predict %s", g.id)
+            chunks.append(f"⚠ {g.home} — {g.away}: ошибка расчёта ({e})")
+    text = "\n\n".join(chunks)
+    # разбить на сообщения <= 3900
+    while text:
+        part = text[:3900]
+        cut = part.rfind("\n\n") if len(text) > 3900 else len(part)
+        if cut < 500:
+            cut = len(part)
+        await update.message.reply_text(part[:cut], parse_mode="Markdown")
+        text = text[cut:].lstrip("\n")
+
+
+async def cmd_max(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Статус публикации в мессенджер MAX."""
+    if not config.MAX_TOKEN:
+        await update.message.reply_text(
+            "MAX пока не подключён.\n\n"
+            "1. Создайте бота на business.max.ru (нужен верифицированный профиль "
+            "ИП/юрлица/самозанятого) и скопируйте токен.\n"
+            "2. Впишите в .env: MAX_BOT_TOKEN=...\n"
+            "3. Добавьте бота в канал MAX администратором.\n"
+            "4. Выполните: python3 max_setup.py wait — он покажет chat_id.\n"
+            "5. Впишите MAX_CHAT_ID=... и перезапустите бота."
+        )
+        return
+    if not config.MAX_CHAT_IDS:
+        await update.message.reply_text(
+            "Токен MAX есть, но chat_id не задан.\n"
+            "Добавьте бота в канал MAX и выполните: python3 max_setup.py wait"
+        )
+        return
+    await update.message.reply_text(
+        "MAX подключён, публикую в: " + ", ".join(config.MAX_CHAT_IDS)
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Команды:\n"
+        "/games — список матчей\n"
+        "/predict — прогнозы по живым матчам\n"
+        "/start — включить уведомления\n"
+        "/stop — выключить уведомления\n"
+        "/channel — статус подключения канала\n\n"
+        "*Как читать прогноз*\n"
+        "🎯 *БЕРЁМ:* — конкретная ставка на отрезок.\n"
+        "• ТБ 41.5 (обе команды вместе) — сумма очков (голов) обеих команд за отрезок.\n"
+        "• ИТБ Boston 21.5 — индивидуальный тотал: очки только одной команды.\n"
+        "• «Boston больше очков, чем Miami, в четверти» — сравнение счёта САМОГО отрезка, матч не важен.\n"
+        "• 76% — вероятность по модели.\n"
+        "• кф ~1.32 — честный коэффициент (1 ÷ вероятность): если у букмекера выше — выгодно.\n"
+        "• Уверенность: высокая 75%+, средняя 65–74%, низкая ниже 65%.\n"
+        "Если стоит «БЕРЁМ: пропуск» — перевеса нет, лучше не ставить.\n"
+        "Блок «📊 Расчёт» — три рынка: тотал отрезка, «забьёт каждая» (ОЗ), гол/очки в ближ. 5–10 мин.",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Показать статус канала; в группе/канале — показать chat_id этого чата."""
+    chat = update.effective_chat
+    if chat and chat.type in ("group", "supergroup", "channel"):
+        await update.message.reply_text(
+            f"id этого чата: `{chat.id}`\n"
+            f"Настройка: добавьте в .env\n"
+            f"TELEGRAM_CHANNEL={chat.id}\n"
+            f"и перезапустите бота. Бот должен быть администратором "
+            f"канала с правом публикации сообщений.",
+            parse_mode="Markdown",
+        )
+        return
+    if config.CHANNEL:
+        only = " (только канал, личные уведомления выключены)" if config.CHANNEL_ONLY else ""
+        await update.message.reply_text(
+            f"Канал подключён: {config.CHANNEL}{only}.\n"
+            f"Прогнозы будут публиковаться туда автоматически."
+        )
+    else:
+        await update.message.reply_text(
+            "Канал пока не настроен.\n\n"
+            "1. Добавьте бота в канал администратором (право «Публикация сообщений»).\n"
+            "2. Напишите /channel в канале — бот покажет id канала.\n"
+            "3. Вставьте в .env строку:\n"
+            "   TELEGRAM_CHANNEL=<id>\n"
+            "4. Перезапустите бота."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Запуск
+# ---------------------------------------------------------------------------
+
+async def _post_init(app: Application) -> None:
+    app.bot_data["http"] = aiohttp.ClientSession()
+    app.bot_data["state"] = BotState()
+    app.bot_data["khl"] = KhlClient(app.bot_data["http"])
+    app.bot_data["max"] = (
+        MaxPublisher(config.MAX_TOKEN, config.MAX_CHAT_IDS, app.bot_data["http"])
+        if config.MAX_TOKEN else None
+    )
+    app.job_queue.run_repeating(
+        lambda ctx: scan(ctx.application),
+        interval=config.SCAN_INTERVAL,
+        first=15,
+        name="scan",
+    )
+    await app.bot.set_my_commands([
+        BotCommand("games", "текущие матчи"),
+        BotCommand("predict", "прогнозы по живым матчам"),
+        BotCommand("start", "включить уведомления"),
+        BotCommand("stop", "выключить уведомления"),
+        BotCommand("channel", "подключить канал"),
+        BotCommand("max", "статус публикации в MAX"),
+        BotCommand("help", "помощь"),
+    ])
+    if config.CHANNEL:
+        log.info("канал: %s%s", config.CHANNEL, " (только канал)" if config.CHANNEL_ONLY else "")
+    if config.MAX_TOKEN:
+        if config.MAX_CHAT_IDS:
+            log.info("MAX: %d чат(ов): %s", len(config.MAX_CHAT_IDS), ", ".join(config.MAX_CHAT_IDS))
+        else:
+            log.warning("MAX: токен есть, но MAX_CHAT_ID не задан — публикации не будет "
+                        "(узнать chat_id: python3 max_setup.py wait)")
+    log.info("бот запущен, интервал скана %s с", config.SCAN_INTERVAL)
+
+
+async def _post_shutdown(app: Application) -> None:
+    session: Optional[aiohttp.ClientSession] = app.bot_data.get("http")
+    if session:
+        await session.close()
+
+
+def main() -> None:
+    if not config.TOKEN:
+        print(
+            "Не задан TELEGRAM_BOT_TOKEN.\n"
+            "Создайте файл .env рядом с ботом:\n"
+            "  TELEGRAM_BOT_TOKEN=123456:ABC-your-token\n"
+            "или экспортируйте переменную окружения.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    app = (
+        Application.builder()
+        .token(config.TOKEN)
+        .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
+        .build()
+    )
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CommandHandler("games", cmd_games))
+    app.add_handler(CommandHandler("predict", cmd_predict))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("channel", cmd_channel))
+    app.add_handler(CommandHandler("max", cmd_max))
+    log.info("polling…")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
