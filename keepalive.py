@@ -72,6 +72,14 @@ def main() -> None:
     last_save = time.time()
 
     while time.time() < deadline:
+        # «пульс» — по нему видно в репозитории, что бот жив (коммитится вместе с data/)
+        try:
+            (ROOT / "data").mkdir(exist_ok=True)
+            (ROOT / "data" / "heartbeat.txt").write_text(
+                "alive %s pid=%d\n" % (time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), os.getpid()),
+                encoding="utf-8")
+        except Exception:
+            pass
         print("[supervisor] запуск bot.py", flush=True)
         proc = subprocess.Popen([sys.executable, "bot.py"], cwd=ROOT)
         while proc.poll() is None:

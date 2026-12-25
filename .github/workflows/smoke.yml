@@ -1,0 +1,45 @@
+name: smoke
+
+# Быстрая проверка окружения (1–2 минуты, ничего не публикует в канал):
+# токены, доступ бота к каналу, доступ к источникам данных.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Зависимости
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: .env из секретов
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHANNEL: ${{ secrets.TELEGRAM_CHANNEL }}
+          MAX_TOKEN: ${{ secrets.MAX_BOT_TOKEN }}
+          MAX_CHAT: ${{ secrets.MAX_CHAT_ID }}
+        run: |
+          {
+            echo "TELEGRAM_BOT_TOKEN=${TG_TOKEN}"
+            echo "TELEGRAM_CHANNEL=${TG_CHANNEL}"
+            echo "TELEGRAM_CHANNEL_ONLY=1"
+            echo "MAX_BOT_TOKEN=${MAX_TOKEN}"
+            echo "MAX_CHAT_ID=${MAX_CHAT}"
+          } > .env
+          echo "строк в .env: $(wc -l < .env)"
+
+      - name: Проверка
+        run: python smoke.py
+
+      - name: Самопроверка модели
+        run: python dry_run.py
