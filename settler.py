@@ -50,12 +50,22 @@ def period_points(g: Any, period: int) -> Optional[tuple[int, int]]:
         return None
 
 
+ZERO_CLOCKS = {"0.0", "0:00", "0:00.0", "00:00"}
+
+
 def period_is_final(g: Any, period: int) -> bool:
-    """Отрезок закончился: матч завершён или уже идёт следующий отрезок."""
+    """Отрезок закончился: матч завершён, идёт следующий отрезок или часы на нуле."""
     if g.state == "post":
         return True
     cur = g.period or 0
-    return cur > period
+    if cur > period:
+        return True
+    if cur == period and (g.clock or "").strip() in ZERO_CLOCKS:
+        pts = period_points(g, period)
+        # нули на часах в начале отрезка не считаем концом: счёт отрезка должен быть ненулевым
+        if pts and (pts[0] + pts[1]) > 0:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
