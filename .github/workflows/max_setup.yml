@@ -1,0 +1,47 @@
+name: max-chatid
+
+# Получение chat_id канала MAX (одно нажатие, без компьютера).
+# Перед запуском: добавь бота в канал MAX как администратора с правом публикации.
+# Запуск: Actions → max-chatid → Run workflow. В логе появится строка
+#   chat_id=-69...  тип=channel  название=...
+# Её нужно положить в Settings → Secrets → MAX_CHAT_ID.
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Сколько секунд ждать события от MAX"
+        required: false
+        default: "120"
+
+permissions:
+  contents: read
+
+jobs:
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Зависимости
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: .env из секретов
+        env:
+          MAX_TOKEN: ${{ secrets.MAX_BOT_TOKEN }}
+          MAX_CHAT: ${{ secrets.MAX_CHAT_ID }}
+        run: |
+          {
+            echo "MAX_BOT_TOKEN=${MAX_TOKEN}"
+            echo "MAX_CHAT_ID=${MAX_CHAT}"
+          } > .env
+
+      - name: Проверить токен MAX
+        run: python max_setup.py me
+
+      - name: Ждать событие от MAX
+        run: python max_setup.py wait ${{ inputs.seconds }}

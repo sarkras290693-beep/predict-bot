@@ -58,7 +58,19 @@ async def main() -> int:
             ok = False
             print(f"[3] ESPN: ОШИБКА {e}")
 
-        # 3) MAX (если токен есть)
+        # 3) MAX: если токена нет — проверяем хотя бы связь и TLS-сертификат
+        if not config.MAX_TOKEN:
+            from sources_max import MAX_API, _ssl_context
+            try:
+                async with s.get(f"{MAX_API}/me", headers={"Authorization": "dummy"},
+                                 ssl=_ssl_context(), timeout=aiohttp.ClientTimeout(total=25)) as r:
+                    body = await r.text()
+                    ok_tls = r.status in (200, 401)
+                    print(f"[4] MAX без токена: HTTP {r.status} ({body[:60]}) — "
+                          f"{'связь и сертификат в порядке' if ok_tls else 'проблема'}")
+            except Exception as e:
+                ok = False
+                print(f"[4] MAX: ОШИБКА {e}")
         if config.MAX_TOKEN:
             from sources_max import MAX_API, _ssl_context
             try:
