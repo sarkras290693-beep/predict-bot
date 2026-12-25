@@ -1,0 +1,210 @@
+"""Итоги отправленных карточек: зашло / не зашло, статистика, ROI.
+
+Каждая отправленная карточка хранит `meta` — описание ставки:
+    sport, game_id, period, period_label, market, line, p, bet_text
+
+По нему после окончания отрезка считается результат, пост в канале
+редактируется (дописывается итог), а цифры уходят в статистику.
+"""
+from __future__ import annotations
+
+import time
+from typing import Any, Optional
+
+# какие рынки можно закрыть по счёту отрезка (остальные просто снимаем)
+SETTLEABLE = {"total_over", "it_home_over", "it_away_over", "home_more",
+              "away_more", "both_min", "goal_in_period", "btts"}
+
+
+def _plural(n: int, one_: str, few: str, many: str) -> str:
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one_
+    if 2 <= n % 10 <= 4 and not (12 <= n % 100 <= 14):
+        return few
+    return many
+
+
+def unit_word(sport: str, n: int) -> str:
+    """«1 очко / 3 очка / 5 очков», «1 гол / 2 гола / 5 голов»."""
+    if sport == "basketball":
+        return _plural(n, "очко", "очка", "очков")
+    return _plural(n, "гол", "гола", "голов")
+
+
+# ---------------------------------------------------------------------------
+# Данные матча
+# ---------------------------------------------------------------------------
+
+def period_points(g: Any, period: int) -> Optional[tuple[int, int]]:
+    """Очки/голы каждой команды в конкретном отрезке."""
+    ps = g.ref.get("period_scores") or {}
+    v = ps.get(period)
+    if v is None:
+        v = ps.get(str(period))
+    if v is None:
+        return None
+    try:
+        return int(v[0]), int(v[1])
+    except (TypeError, IndexError):
+        return None
+
+
+def period_is_final(g: Any, period: int) -> bool:
+    """Отрезок закончился: матч завершён или уже идёт следующий отрезок."""
+    if g.state == "post":
+        return True
+    cur = g.period or 0
+    return cur > period
+
+
+# ---------------------------------------------------------------------------
+# Результат ставки
+# ---------------------------------------------------------------------------
+
+def evaluate(meta: dict, h: int, a: int) -> bool:
+    """Засчиталась ли ставка при счёте отрезка h:a."""
+    m = meta.get("market")
+    line = float(meta.get("line") or 0.0)
+    if m == "total_over":
+        return (h + a) > line
+    if m == "it_home_over":
+        return h > line
+    if m == "it_away_over":
+        return a > line
+    if m == "home_more":
+        return h > a
+    if m == "away_more":
+        return a > h
+    if m == "both_min":
+        return h >= line and a >= line
+    if m == "goal_in_period":
+        return (h + a) > 0
+    if m == "btts":
+        return h > 0 and a > 0
+    return False
+
+
+def result_line(meta: dict, h: int, a: int, won: bool) -> str:
+    """Строка, которая дописывается к посту после окончания отрезка."""
+    sport = meta.get("sport", "")
+    unit = unit_word(sport, h + a)
+    plabel = meta.get("period_label") or "отрезка"
+    bet = meta.get("bet_text") or "ставка"
+    total = h + a
+    mark = "✅ ЗАШЛО" if won else "❌ НЕ ЗАШЛО"
+    m = meta.get("market")
+    if m in ("it_home_over", "it_away_over"):
+        detail = f"{h}:{a} в разрезе команд"
+    elif m in ("home_more", "away_more"):
+        detail = f"{h}:{a}"
+    elif m in ("goal_in_period", "btts"):
+        detail = f"{h}:{a} — {total} {unit_word(sport, total)}"
+    else:
+        detail = f"{h}:{a} = {total} {unit_word(sport, total)}"
+    return (f"🏁 *Итог {plabel}*: {detail}\n"
+            f"{mark} — {bet}")
+
+
+# ---------------------------------------------------------------------------
+# Статистика
+# ---------------------------------------------------------------------------
+
+def empty_day() -> dict:
+    return {"cards": 0, "won": 0, "lost": 0, "staked": 0.0,
+            "returned": 0.0, "odds_sum": 0.0,
+            "by_sport": {}}
+
+
+def add_result(day: dict, meta: dict, won: bool) -> dict:
+    """Добавить результат в дневную статистику (флэт: 1 единица на ставку)."""
+    p = float(meta.get("p") or 0.0)
+    odds = (1.0 / p) if p > 0 else 1.0
+    sport = meta.get("sport", "other")
+    d = day if isinstance(day, dict) and "cards" in day else empty_day()
+    d["cards"] += 1
+    d["staked"] += 1.0
+    d["odds_sum"] += odds
+    if won:
+        d["won"] += 1
+        d["returned"] += odds
+    else:
+        d["lost"] += 1
+    sp = d.setdefault("by_sport", {}).setdefault(
+        sport, {"cards": 0, "won": 0, "staked": 0.0, "returned": 0.0})
+    sp["cards"] += 1
+    sp["staked"] += 1.0
+    if won:
+        sp["won"] += 1
+        sp["returned"] += odds
+    return d
+
+
+def merge_days(days: dict) -> dict:
+    total = empty_day()
+    for d in (days or {}).values():
+        total["cards"] += d.get("cards", 0)
+        total["won"] += d.get("won", 0)
+        total["lost"] += d.get("lost", 0)
+        total["staked"] += d.get("staked", 0.0)
+        total["returned"] += d.get("returned", 0.0)
+        total["odds_sum"] += d.get("odds_sum", 0.0)
+    return total
+
+
+def roi(day: dict) -> float:
+    st = day.get("staked", 0.0)
+    if st <= 0:
+        return 0.0
+    return (day.get("returned", 0.0) - st) / st * 100.0
+
+
+def winrate(day: dict) -> float:
+    n = day.get("won", 0) + day.get("lost", 0)
+    return (day.get("won", 0) / n * 100.0) if n else 0.0
+
+
+SPORT_RU = {"basketball": "🏀 баскетбол", "hockey": "🏒 хоккей", "soccer": "⚽ футбол"}
+
+
+def summary_text(days: dict, title: str = "СВОДКА") -> str:
+    """Пост-сводка для канала: цифры за день и за всё время."""
+    today = time.strftime("%Y-%m-%d")
+    day = (days or {}).get(today) or empty_day()
+    total = merge_days(days)
+
+    def block(name: str, d: dict) -> list[str]:
+        if not d.get("cards"):
+            return [f"*{name}*: пока нет закрытых прогнозов"]
+        avg_odds = d["odds_sum"] / max(1, d["cards"])
+        return [
+            f"*{name}*",
+            f"• Прогнозов: {d['cards']} · зашло {d['won']} · не зашло {d['lost']}",
+            f"• Проходимость: {winrate(d):.0f}%",
+            f"• Средний кф: ~{avg_odds:.2f}",
+            f"• ROI (флэт 1 ед.): {roi(d):+.1f}%",
+        ]
+
+    lines = [f"📊 *{title}*", ""]
+    lines += block("За сегодня", day)
+    lines.append("")
+    if total["cards"] > day["cards"]:
+        lines += block("За всё время", total)
+        lines.append("")
+
+    by = day.get("by_sport") or {}
+    parts = []
+    for key, sp in by.items():
+        if not sp.get("cards"):
+            continue
+        wr = sp["won"] / sp["cards"] * 100.0
+        r = (sp["returned"] - sp["staked"]) / sp["staked"] * 100.0 if sp["staked"] else 0.0
+        parts.append(f"{SPORT_RU.get(key, key)}: {sp['won']}/{sp['cards']} · ROI {r:+.0f}%")
+    if parts:
+        lines += ["*По видам спорта*", *[f"• {p}" for p in parts], ""]
+
+    lines += [
+        "_Считаем по закрытым прогнозам: 1 единица на ставку, кф = 1/вероятность модели. "
+        "ROI — это прибыль на оборот, а не гарантия._",
+    ]
+    return "\n".join(lines)

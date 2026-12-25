@@ -21,6 +21,7 @@ from telegram.error import Forbidden, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 import config
+import settler
 from predictor import (
     QuarterForecast,
     SegmentForecast,
@@ -90,6 +91,26 @@ class BotState:
         self.khl_table: dict[str, tuple[float, float, int]] = {}
         self.khl_table_ts: float = 0.0
         self.last_scan: float = time.time()
+        # отправленные, но ещё не закрытые карточки: key -> {meta, text, refs, ts}
+        self.cards: dict[str, dict] = _load_json(config.DATA_DIR / "cards.json", {})
+        # статистика по дням: {"days": {"2026-12-25": {...}}}
+        self.stats: dict[str, dict] = _load_json(config.DATA_DIR / "stats.json", {})
+
+    # --- карточки и статистика -------------------------------------------
+    def add_card(self, key: str, meta: dict, text: str, refs: list) -> None:
+        self.cards[key] = {"meta": meta, "text": text, "refs": refs, "ts": time.time()}
+        _save_json(config.DATA_DIR / "cards.json", self.cards)
+
+    def drop_card(self, key: str) -> None:
+        if self.cards.pop(key, None) is not None:
+            _save_json(config.DATA_DIR / "cards.json", self.cards)
+
+    def register_result(self, meta: dict, won: bool) -> None:
+        days = self.stats.setdefault("days", {})
+        day_key = time.strftime("%Y-%m-%d", time.localtime())
+        day = days.get(day_key) or settler.empty_day()
+        days[day_key] = settler.add_result(day, meta, won)
+        _save_json(config.DATA_DIR / "stats.json", self.stats)
 
     def mark(self, key: str) -> bool:
         """Возвращает True, если ключ новый (и запоминает его)."""
@@ -123,14 +144,21 @@ class BotState:
 # Рассылка
 # ---------------------------------------------------------------------------
 
-async def broadcast(app: Application, text: str) -> None:
-    """Отправить прогноз: в канал (если настроен) и личным подписчикам."""
+async def broadcast(app: Application, text: str, meta: Optional[dict] = None) -> None:
+    """Отправить прогноз: в канал (если настроен) и личным подписчикам.
+
+    meta — описание ставки; если передано, карточка запоминается,
+    чтобы после окончания отрезка дописать в этот же пост итог.
+    """
     state: BotState = app.bot_data["state"]
+    refs: list[list] = []
 
     # 1) Канал
     if config.CHANNEL:
         try:
-            await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
+            msg = await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
+            if msg is not None:
+                refs.append([msg.chat_id, msg.message_id])
         except TelegramError as e:
             log.warning("канал %s: %s — добавьте бота администратором с правом публикации",
                         config.CHANNEL, e)
@@ -147,15 +175,64 @@ async def broadcast(app: Application, text: str) -> None:
 
     # 3) Личные подписчики (если не включён режим «только канал»)
     if config.CHANNEL_ONLY:
+        if meta and refs:
+            state.add_card(_card_key(meta), meta, text, refs)
         return
     for chat_id in list(state.subscribers):
         try:
-            await app.bot.send_message(chat_id, text, parse_mode="Markdown")
+            msg = await app.bot.send_message(chat_id, text, parse_mode="Markdown")
+            if msg is not None:
+                refs.append([msg.chat_id, msg.message_id])
         except Forbidden:
             state.subscribers.discard(chat_id)
             state.save_subs()
         except TelegramError as e:
             log.warning("send %s: %s", chat_id, e)
+
+    if meta and refs:
+        state.add_card(_card_key(meta), meta, text, refs)
+
+
+def _card_key(meta: dict) -> str:
+    return (f"{meta.get('game_id')}:p{meta.get('period')}:"
+            f"{meta.get('market')}:{meta.get('line')}")
+
+
+async def settle_open_cards(app: Application, games: list[Game]) -> None:
+    """Закрыть карточки, чьи отрезки уже закончились: дописать итог в пост."""
+    state: BotState = app.bot_data["state"]
+    if not state.cards:
+        return
+    by_id = {g.id: g for g in games}
+    for key in list(state.cards):
+        card = state.cards[key]
+        meta = card.get("meta") or {}
+        g = by_id.get(str(meta.get("game_id")))
+        if g is None:
+            continue
+        if meta.get("market") not in settler.SETTLEABLE:
+            state.drop_card(key)   # «гол в ближ. 5 мин» по счёту отрезка не проверить
+            continue
+        period = int(meta.get("period") or 0)
+        if not settler.period_is_final(g, period):
+            continue
+        pts = settler.period_points(g, period)
+        if pts is None:
+            continue  # разбивки по отрезкам ещё нет — закроем на следующем скане
+        h, a = pts
+        won = settler.evaluate(meta, h, a)
+        tail = settler.result_line(meta, h, a, won)
+        new_text = (card.get("text") or "") + "\n\n" + tail
+        for chat_id, message_id in card.get("refs") or []:
+            try:
+                await app.bot.edit_message_text(
+                    chat_id=chat_id, message_id=int(message_id),
+                    text=new_text[:4000], parse_mode="Markdown")
+            except TelegramError as e:
+                log.warning("edit %s/%s: %s", chat_id, message_id, e)
+        state.register_result(meta, won)
+        state.drop_card(key)
+        log.info("итог: %s — %s (%d:%d)", key, "зашло" if won else "не зашло", h, a)
 
 
 # ---------------------------------------------------------------------------
@@ -217,12 +294,24 @@ def _odds(p: float) -> str:
     return f"{1.0 / p:.2f}"
 
 
-def _pick(cands: list[tuple[str, float, str]]) -> tuple[str, float, str]:
-    """Главный прогноз: самый вероятный рынок из «разумного» диапазона 50–97%."""
+def _pick(cands: list[tuple]) -> tuple[str, float, str, dict]:
+    """Главный прогноз: самый вероятный рынок из «разумного» диапазона 50–85%.
+
+    Элемент cands: (текст ставки, вероятность, короткая метка, meta для расчёта итога).
+    """
     good = [c for c in cands if 0.5 <= c[1] <= 0.85]
     if not good:
-        return "", 0.0, ""
-    return max(good, key=lambda x: x[1])
+        return "", 0.0, "", {}
+    label, p, short, *rest = max(good, key=lambda x: x[1])
+    return label, p, short, (rest[0] if rest else {})
+
+
+def _mk_meta(g: Game, sport: str, period: int, period_label: str,
+             market: str, line: float, pick: str, p: float) -> dict:
+    """Описание ставки для последующего подсчёта итога."""
+    return {"sport": sport, "game_id": g.id, "period": int(period),
+            "period_label": period_label, "market": market,
+            "line": float(line), "bet_text": pick, "p": float(p)}
 
 
 def _pick_block(pick: str, p: float, short: str,
@@ -233,12 +322,12 @@ def _pick_block(pick: str, p: float, short: str,
                  "Явного перевеса нет — этот отрезок лучше не ставить."]
         if best:
             lines.append("• Если всё же играть: " + " · ".join(
-                f"{l} — {pct(pp)} (кф ~{_odds(pp)})" for l, pp, _ in best))
+                f"{l} — {pct(pp)} (кф ~{_odds(pp)})" for l, pp, *_ in best))
         return lines
     head = f"*Ставка: {short}* · " if short else ""
     lines = ["", f"🎯 *БЕРЁМ: {pick}*",
              f"{head}{pct(p)} · кф ~{_odds(p)} · уверенность: {_confidence_word(p)}"]
-    alt_txt = [f"{l} — {pct(pp)}" for l, pp, _ in alts if pp >= 0.35][:2]
+    alt_txt = [f"{l} — {pct(pp)}" for l, pp, *_ in alts if pp >= 0.35][:2]
     if alt_txt:
         lines.append("• Ещё варианты: " + " · ".join(alt_txt))
     return lines
@@ -271,12 +360,17 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
     goal_label = f"ещё гол до конца {gen}" if f.scored else f"гол в {prep}"
 
     cands = [
-        (total_label, p_total, f"ТБ {f.scored + 1.5:.1f}" if f.scored else "ТБ 1.5"),
-        (goal_label, p_any, ""),
-        ("забьёт каждая команда", f.p_btts, "ОЗ"),
-        ("гол в ближ. 5 мин", f.p_goal_next_5, ""),
+        (total_label, p_total, f"ТБ {f.scored + 1.5:.1f}" if f.scored else "ТБ 1.5",
+         _mk_meta(g, "hockey", period, gen, "total_over",
+                  f.scored + 1.5 if f.scored else 1.5, total_label, p_total)),
+        (goal_label, p_any, "",
+         _mk_meta(g, "hockey", period, gen, "goal_in_period", 0.5, goal_label, p_any)),
+        ("забьёт каждая команда", f.p_btts, "ОЗ",
+         _mk_meta(g, "hockey", period, gen, "btts", 0.5, "забьёт каждая команда", f.p_btts)),
+        ("гол в ближ. 5 мин", f.p_goal_next_5, "",
+         _mk_meta(g, "hockey", period, gen, "goal_next5", 0.5, "гол в ближ. 5 мин", f.p_goal_next_5)),
     ]
-    pick, p_pick, short = _pick(cands)
+    pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
 
     lines += _pick_block(pick, p_pick, short, alts)
@@ -296,7 +390,7 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
         DISCLAIMER,
     ]
     lines += calc
-    return "\n".join(lines)
+    return "\n".join(lines), pick_meta
 
 
 def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
@@ -308,11 +402,15 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
     total_label = f"тотал {gen} больше {scored + 1.5:.1f}"
     p_total = 1 - math.exp(-r) * (1 + r)
     cands = [
-        (total_label, p_total, f"ТБ {scored + 1.5:.1f}"),
-        (f"ещё гол до конца {gen}", p_any, ""),
-        ("забьёт каждая команда", f.p_btts, "ОЗ"),
+        (total_label, p_total, f"ТБ {scored + 1.5:.1f}",
+         _mk_meta(g, "hockey", period, gen, "total_over", scored + 1.5, total_label, p_total)),
+        (f"ещё гол до конца {gen}", p_any, "",
+         _mk_meta(g, "hockey", period, gen, "goal_in_period", 0.5,
+                  f"ещё гол до конца {gen}", p_any)),
+        ("забьёт каждая команда", f.p_btts, "ОЗ",
+         _mk_meta(g, "hockey", period, gen, "btts", 0.5, "забьёт каждая команда", f.p_btts)),
     ]
-    pick, p_pick, short = _pick(cands)
+    pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
     return "\n".join([
         f"🏒 *{g.league_ru}* · гол в {gen}!",
@@ -322,7 +420,7 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
         f"• Ещё гол: {pct(p_any)} · ждём ещё ~{f.exp_remaining:.2f}",
         f"• Тотал {gen} > {scored + 1.5:.1f}: {pct(p_total)}",
         f"• Гол в ближ. 5 мин: {pct(f.p_goal_next_5)} · 10 мин: {pct(f.p_goal_next_10)}",
-    ])
+    ]), pick_meta
 
 
 def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
@@ -363,13 +461,20 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
     away_it = f"индивидуальный тотал {g.away} больше {f.away_line:.1f} в {prep}"
 
     cands = [
-        (total_label, f.p_over_low, f"ТБ {f.line_low:.1f} (сумма двух)"),
-        (home_it, f.p_home_over, f"ИТБ {g.home} {f.home_line:.1f}"),
-        (away_it, f.p_away_over, f"ИТБ {g.away} {f.away_line:.1f}"),
-        (winner_label, p_winner, ""),
-        (both_label, f.p_both_min, ""),
+        (total_label, f.p_over_low, f"ТБ {f.line_low:.1f} (сумма двух)",
+         _mk_meta(g, "basketball", period, gen, "total_over", f.line_low, total_label, f.p_over_low)),
+        (home_it, f.p_home_over, f"ИТБ {g.home} {f.home_line:.1f}",
+         _mk_meta(g, "basketball", period, gen, "it_home_over", f.home_line, home_it, f.p_home_over)),
+        (away_it, f.p_away_over, f"ИТБ {g.away} {f.away_line:.1f}",
+         _mk_meta(g, "basketball", period, gen, "it_away_over", f.away_line, away_it, f.p_away_over)),
+        (winner_label, p_winner, "",
+         _mk_meta(g, "basketball", period, gen,
+                  "home_more" if f.p_home_more >= f.p_away_more else "away_more", 0.0,
+                  winner_label, p_winner)),
+        (both_label, f.p_both_min, "",
+         _mk_meta(g, "basketball", period, gen, "both_min", f.team_line, both_label, f.p_both_min)),
     ]
-    pick, p_pick, short = _pick(cands)
+    pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
 
     lines += _pick_block(pick, p_pick, short, alts)
@@ -388,7 +493,7 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
         "",
         DISCLAIMER,
     ]
-    return "\n".join(lines)
+    return "\n".join(lines), pick_meta
 
 
 def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float) -> str:
@@ -404,13 +509,16 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float) ->
     p_any_rem = 1 - math.exp(-max(0.0, f.exp_remaining))
     total_label = f"тотал {h_prep} тайме больше 1.5"
     goal_label = f"ещё гол до конца тайма" if f.scored else f"гол в {h_prep} тайме"
+    hl = f"{half}-го тайма"
     cands = [
-        (total_label, f.p_over_1_5, "ТБ 1.5"),
-        (goal_label, p_any_rem, ""),
-        ("забьёт каждая команда", f.p_btts, "ОЗ"),
-        ("гол в ближ. 10 мин", f.p_goal_next_10, ""),
+        (total_label, f.p_over_1_5, "ТБ 1.5",
+         _mk_meta(g, "soccer", half, hl, "total_over", 1.5, total_label, f.p_over_1_5)),
+        (goal_label, p_any_rem, "",
+         _mk_meta(g, "soccer", half, hl, "goal_in_period", 0.5, goal_label, p_any_rem)),
+        ("забьёт каждая команда", f.p_btts, "ОЗ",
+         _mk_meta(g, "soccer", half, hl, "btts", 0.5, "забьёт каждая команда", f.p_btts)),
     ]
-    pick, p_pick, short = _pick(cands)
+    pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
 
     lines += _pick_block(pick, p_pick, short, alts)
@@ -424,17 +532,21 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float) ->
         "",
         DISCLAIMER,
     ]
-    return "\n".join(lines)
+    return "\n".join(lines), pick_meta
 
 
 def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
     h = "1-й" if half == 1 else "2-й"
     p_any_rem = 1 - math.exp(-max(0.0, f.exp_remaining))
     total_label = f"тотал {h} тайма больше {f.scored + 1.5:.1f}"
-    cands = [(total_label, f.p_over_1_5, f"ТБ {f.scored + 1.5:.1f}"),
-             ("ещё гол до конца тайма", p_any_rem, ""),
-             ("забьёт каждая команда", f.p_btts, "ОЗ")]
-    pick, p_pick, short = _pick(cands)
+    hl = f"{half}-го тайма"
+    cands = [(total_label, f.p_over_1_5, f"ТБ {f.scored + 1.5:.1f}",
+              _mk_meta(g, "soccer", half, hl, "total_over", f.scored + 1.5, total_label, f.p_over_1_5)),
+             ("ещё гол до конца тайма", p_any_rem, "",
+              _mk_meta(g, "soccer", half, hl, "goal_in_period", 0.5, "ещё гол до конца тайма", p_any_rem)),
+             ("забьёт каждая команда", f.p_btts, "ОЗ",
+              _mk_meta(g, "soccer", half, hl, "btts", 0.5, "забьёт каждая команда", f.p_btts))]
+    pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
     return "\n".join([
         f"⚽ *{g.league_ru}* · гол в {h} тайме!",
@@ -444,7 +556,7 @@ def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
         f"• Ждём ещё голов: ~{f.exp_remaining:.2f}",
         f"• Ещё гол: {pct(p_any_rem)}",
         f"• Гол в ближ. 5 мин: {pct(f.p_goal_next_5)} · 10 мин: {pct(f.p_goal_next_10)}",
-    ])
+    ]), pick_meta
 
 
 # ---------------------------------------------------------------------------
@@ -643,7 +755,8 @@ async def handle_hockey(app: Application, g: Game) -> None:
             return
         f = _hockey_forecast(app, g, period, elapsed, periods)
         if f:
-            await broadcast(app, _hockey_period_text(g, f, period, periods))
+            text, meta = _hockey_period_text(g, f, period, periods)
+            await broadcast(app, text, meta)
         state.goals_seen[(g.id, period)] = goals_in_period
         return
 
@@ -654,7 +767,8 @@ async def handle_hockey(app: Application, g: Game) -> None:
         return
     f = _hockey_forecast(app, g, period, elapsed, periods)
     if f:
-        await broadcast(app, _hockey_period_goal_text(g, f, period, goals_in_period))
+        text, meta = _hockey_period_goal_text(g, f, period, goals_in_period)
+        await broadcast(app, text, meta)
 
 
 async def handle_basketball(app: Application, g: Game) -> None:
@@ -681,14 +795,16 @@ async def handle_basketball(app: Application, g: Game) -> None:
             return
         f = _basketball_forecast(app, g, period, elapsed)
         if f:
-            await broadcast(app, _basketball_text(g, f, period, periods))
+            text, meta = _basketball_text(g, f, period, periods)
+            await broadcast(app, text, meta)
         return
 
     # 2) середина периода -> одно обновление
     if rem is not None and 0 < rem <= pm * 60 / 2 and state.mark(f"{g.id}:q{period}:mid"):
         f = _basketball_forecast(app, g, period, elapsed)
         if f:
-            await broadcast(app, _basketball_text(g, f, period, periods, update=True))
+            text, meta = _basketball_text(g, f, period, periods, update=True)
+            await broadcast(app, text, meta)
 
 
 async def handle_soccer(app: Application, g: Game) -> None:
@@ -719,7 +835,8 @@ async def handle_soccer(app: Application, g: Game) -> None:
     if state.mark(entry_key) and elapsed < 42:
         f, elapsed = await _soccer_half_forecast(app, g, half)
         if f:
-            await broadcast(app, _soccer_half_text(g, f, half, elapsed))
+            text, meta = _soccer_half_text(g, f, half, elapsed)
+            await broadcast(app, text, meta)
 
     # гол в текущем тайме -> обновление
     cur = (g.home_score or 0, g.away_score or 0)
@@ -729,7 +846,8 @@ async def handle_soccer(app: Application, g: Game) -> None:
         if state.mark(f"{g.id}:h{half}:g:{cur[0]}:{cur[1]}"):
             f, _ = await _soccer_half_forecast(app, g, half)
             if f:
-                await broadcast(app, _soccer_goal_text(g, f, half))
+                text, meta = _soccer_goal_text(g, f, half)
+                await broadcast(app, text, meta)
 
 
 # ---------------------------------------------------------------------------
@@ -806,6 +924,12 @@ async def scan(app: Application) -> None:
 
         state.last_games = games
         log.info("скан: %d матчей, живых %d", len(games), sum(1 for g in games if g.state == "live"))
+
+        # закрываем карточки, чьи отрезки закончились: дописываем итог в пост
+        try:
+            await settle_open_cards(app, games)
+        except Exception:
+            log.exception("settle")
 
         for g in games:
             try:
@@ -914,7 +1038,7 @@ async def cmd_predict(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 periods = await _hockey_period_scores(app, g)
                 elapsed = _period_elapsed(g, period, pm, state)
                 f = _hockey_forecast(app, g, period, elapsed, periods)
-                chunks.append(_hockey_period_text(g, f, period, periods))
+                chunks.append(_hockey_period_text(g, f, period, periods)[0])
             elif g.sport == "basketball":
                 periods_n = int(g.ref.get("periods") or 4)
                 period = min(g.period or 1, periods_n + 3)
@@ -923,12 +1047,12 @@ async def cmd_predict(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 elapsed = (max(0.0, pm - rem / 60.0) if rem is not None
                            else _period_elapsed(g, period, pm, state))
                 f = _basketball_forecast(app, g, period, elapsed)
-                chunks.append(_basketball_text(g, f, period, periods_n))
+                chunks.append(_basketball_text(g, f, period, periods_n)[0])
             else:
                 half = g.period if g.period in (1, 2) else 1
                 f, elapsed = await _soccer_half_forecast(app, g, half)
                 if f:
-                    chunks.append(_soccer_half_text(g, f, half, elapsed))
+                    chunks.append(_soccer_half_text(g, f, half, elapsed)[0])
         except Exception as e:
             log.exception("predict %s", g.id)
             chunks.append(f"⚠ {g.home} — {g.away}: ошибка расчёта ({e})")
@@ -1023,6 +1147,37 @@ async def cmd_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 # Запуск
 # ---------------------------------------------------------------------------
 
+async def post_summary(app: Application, manual: bool = False) -> None:
+    """Сводка дня в канал: сколько прогнозов закрыто, проходимость, ROI."""
+    state: BotState = app.bot_data["state"]
+    text = settler.summary_text(state.stats.get("days") or {})
+    if config.CHANNEL:
+        try:
+            await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
+            log.info("сводка отправлена в канал")
+        except TelegramError as e:
+            log.warning("сводка в канал: %s", e)
+    if manual:
+        return
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Показать статистику по закрытым прогнозам прямо в чате."""
+    state: BotState = context.application.bot_data["state"]
+    await update.message.reply_text(
+        settler.summary_text(state.stats.get("days") or {}, title="СТАТИСТИКА"),
+        parse_mode="Markdown")
+
+
+async def cmd_cards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Сколько карточек ждут своего итога."""
+    state: BotState = context.application.bot_data["state"]
+    n = len(state.cards)
+    keys = "\n".join(f"• {k}" for k in list(state.cards)[-8:])
+    await update.message.reply_text(
+        f"Открытых карточек: {n}" + (f"\n{keys}" if keys else ""))
+
+
 async def _post_init(app: Application) -> None:
     app.bot_data["http"] = aiohttp.ClientSession()
     app.bot_data["state"] = BotState()
@@ -1037,6 +1192,17 @@ async def _post_init(app: Application) -> None:
         first=15,
         name="scan",
     )
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(config.SUMMARY_TZ)
+        app.job_queue.run_daily(
+            lambda ctx: post_summary(ctx.application),
+            time=datetime.time(hour=config.SUMMARY_HOUR, minute=config.SUMMARY_MINUTE, tzinfo=tz),
+            name="summary",
+        )
+        log.info("сводка дня: %02d:%02d %s", config.SUMMARY_HOUR, config.SUMMARY_MINUTE, config.SUMMARY_TZ)
+    except Exception as e:
+        log.warning("не удалось поставить сводку дня: %s", e)
     await app.bot.set_my_commands([
         BotCommand("games", "текущие матчи"),
         BotCommand("predict", "прогнозы по живым матчам"),
@@ -1044,6 +1210,8 @@ async def _post_init(app: Application) -> None:
         BotCommand("stop", "выключить уведомления"),
         BotCommand("channel", "подключить канал"),
         BotCommand("max", "статус публикации в MAX"),
+        BotCommand("stats", "статистика и ROI"),
+        BotCommand("cards", "открытые карточки"),
         BotCommand("help", "помощь"),
     ])
     if config.CHANNEL:
@@ -1087,6 +1255,8 @@ def main() -> None:
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("channel", cmd_channel))
     app.add_handler(CommandHandler("max", cmd_max))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("cards", cmd_cards))
     log.info("polling…")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 

@@ -169,6 +169,11 @@ SECOND_HALF_SHARE = 0.58
 HALF_MINUTES = 45.0
 
 # --- Служебное -------------------------------------------------------------
+# Во сколько по Москве публиковать сводку дня (итоги, проходимость, ROI)
+SUMMARY_HOUR = int(os.environ.get("SUMMARY_HOUR", "6"))
+SUMMARY_MINUTE = int(os.environ.get("SUMMARY_MINUTE", "0"))
+SUMMARY_TZ = os.environ.get("SUMMARY_TZ", "Europe/Moscow")
+
 SCAN_INTERVAL = 60          # секунд между опросами источников (много лиг)
 STANDINGS_TTL = 12 * 3600   # кэш таблиц (сек)
 USER_AGENT = (
