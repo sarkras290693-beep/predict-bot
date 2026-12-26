@@ -224,6 +224,43 @@ def _card_key(meta: dict) -> str:
             f"{meta.get('market')}:{meta.get('line')}")
 
 
+async def _soccer_period_points(app: Application, g: Game, half: int) -> Optional[tuple[int, int]]:
+    """Голы каждой команды в тайме: у футбола ESPN не отдаёт period_scores, считаем по протоколу."""
+    cached = g.ref.get("period_scores") or {}
+    v = cached.get(half) or cached.get(str(half))
+    if v is not None:
+        try:
+            return int(v[0]), int(v[1])
+        except (TypeError, IndexError):
+            pass
+    session: aiohttp.ClientSession = app.bot_data.get("http")
+    if session is None:
+        return None
+    try:
+        summ = await fetch_soccer_summary(session, g.ref.get("league_key", ""), g.ref.get("event_id", ""))
+    except Exception as e:
+        log.warning("soccer summary %s: %s", g.id, e)
+        return None
+    h = a = 0
+    for gl in summ.get("goals") or []:
+        m = gl.get("minute")
+        if m is None:
+            continue
+        try:
+            m = int(m)
+        except (TypeError, ValueError):
+            continue
+        gl_half = 1 if m <= 45 else 2
+        if gl_half != half:
+            continue
+        team = gl.get("team") or ""
+        if team == g.home:
+            h += 1
+        elif team == g.away:
+            a += 1
+    return h, a
+
+
 async def settle_open_cards(app: Application, games: list[Game]) -> None:
     """Закрыть карточки, чьи отрезки уже закончились: дописать итог в пост."""
     state: BotState = app.bot_data["state"]
@@ -243,6 +280,8 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
         if not settler.period_is_final(g, period):
             continue
         pts = settler.period_points(g, period)
+        if pts is None and meta.get("sport") == "soccer":
+            pts = await _soccer_period_points(app, g, period)
         if pts is None:
             continue  # разбивки по отрезкам ещё нет — закроем на следующем скане
         h, a = pts
@@ -727,7 +766,7 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float) ->
 def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
     h = "1-й" if half == 1 else "2-й"
     p_any_rem = 1 - math.exp(-max(0.0, f.exp_remaining))
-    total_label = f"тотал {h} тайма больше {f.scored + 1.5:.1f}"
+    total_label = f"тотал {half}-го тайма больше {f.scored + 1.5:.1f}"
     hl = f"{half}-го тайма"
     cands = [(total_label, f.p_over_1_5, f"ТБ {f.scored + 1.5:.1f}",
               _mk_meta(g, "soccer", half, hl, "total_over", f.scored + 1.5, total_label, f.p_over_1_5)),
