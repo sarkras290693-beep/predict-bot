@@ -1218,6 +1218,8 @@ async def post_summary(app: Application, manual: bool = False) -> None:
     if config.CHANNEL:
         try:
             await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
+            state.stats["last_summary"] = settler.day_key()
+            _save_json(config.DATA_DIR / "stats.json", state.stats)
             log.info("сводка отправлена в канал")
         except TelegramError as e:
             log.warning("сводка в канал: %s", e)
@@ -1227,6 +1229,7 @@ async def post_summary(app: Application, manual: bool = False) -> None:
 
 async def post_fixtures(app: Application) -> None:
     """Утренний пост «что играют сегодня» в канал."""
+    state: BotState = app.bot_data["state"]
     session: aiohttp.ClientSession = app.bot_data["http"]
     try:
         games = await fixtures.fetch_today(session)
@@ -1237,9 +1240,34 @@ async def post_fixtures(app: Application) -> None:
     if config.CHANNEL:
         try:
             await app.bot.send_message(config.CHANNEL, _cut(text), parse_mode="Markdown")
+            state.stats["last_fixtures"] = settler.day_key()
+            _save_json(config.DATA_DIR / "stats.json", state.stats)
             log.info("расписание отправлено в канал: %d матчей", len(games))
         except TelegramError as e:
             log.warning("расписание в канал: %s", e)
+
+
+async def _catchup_daily(app: Application) -> None:
+    """Бот поднялся уже после времени сводки — доотправить её сразу, чтобы день не потерялся."""
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo
+    state: BotState = app.bot_data["state"]
+    tz = ZoneInfo(config.SUMMARY_TZ)
+    now = _dt.now(tz)
+    today = settler.day_key()
+    try:
+        sum_at = now.replace(hour=config.SUMMARY_HOUR, minute=config.SUMMARY_MINUTE,
+                             second=0, microsecond=0)
+        fix_at = now.replace(hour=config.SUMMARY_HOUR, minute=min(59, config.SUMMARY_MINUTE + 5),
+                             second=0, microsecond=0)
+    except ValueError:
+        return
+    if now >= sum_at and state.stats.get("last_summary") != today:
+        log.info("доотправляю сводку за %s", today)
+        await post_summary(app)
+    if now >= fix_at and state.stats.get("last_fixtures") != today:
+        log.info("доотправляю расписание за %s", today)
+        await post_fixtures(app)
 
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1298,6 +1326,7 @@ async def _post_init(app: Application) -> None:
             name="fixtures",
         )
         log.info("сводка дня: %02d:%02d %s", config.SUMMARY_HOUR, config.SUMMARY_MINUTE, config.SUMMARY_TZ)
+        app.create_task(_catchup_daily(app))
     except Exception as e:
         log.warning("не удалось поставить сводку дня: %s", e)
     await app.bot.set_my_commands([
