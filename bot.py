@@ -1757,6 +1757,37 @@ def khl_client(app: Application) -> KhlClient:
 # Обработка матчей
 # ---------------------------------------------------------------------------
 
+_C_LOGGED: dict[str, float] = {}
+
+
+def _log_skip(key: str, msg: str) -> None:
+    """Пишем причину пропуска не чаще раза в 3 минуты на один отрезок."""
+    now = time.time()
+    if now - _C_LOGGED.get(key, 0.0) < 180:
+        return
+    _C_LOGGED[key] = now
+    log.info(msg)
+    _note(msg)
+
+
+async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
+                        what: str) -> bool:
+    """Публикуем карточку и помечаем отрезок — или пропускаем и НЕ помечаем.
+
+    Так слабый вход в начале отрезка не съедает весь отрезок: как только
+    появляются данные (удары, броски, перевес), карточка выйдет на следующем скане.
+    """
+    state: BotState = app.bot_data["state"]
+    if (not meta or meta.get("grade") == "C") and MIN_GRADE in ("A", "B"):
+        _log_skip(key, f"отбор C: пропуск {what} · {key} · "
+                       f"{(meta or {}).get('signals') or 'нет данных'} · "
+                       f"перевес {(meta or {}).get('edge')}")
+        return False
+    state.mark(key)
+    await broadcast(app, text, meta)
+    return True
+
+
 async def handle_hockey(app: Application, g: Game) -> None:
     """Хоккей в лайве: прогноз на каждый период (1, 2, 3, овертайм)."""
     if g.state != "live":
@@ -1784,17 +1815,11 @@ async def handle_hockey(app: Application, g: Game) -> None:
         tilt = await _tilt_for(app, g, ctx)
         if not tilt.ok and elapsed < 4:
             return                     # нет ни бросков, ни времени — ждём
-        if not state.mark(f"{g.id}:p{period}"):
-            return
         f = _hockey_forecast(app, g, period, elapsed, periods)
         if f:
             mb = _market_bias(g, f, "hockey", ctx, 1.0 / 3.0)
             text, meta = _hockey_period_text(g, f, period, periods, tilt, mb)
-            if (not meta or meta.get("grade") == "C") and MIN_GRADE in ("A", "B"):
-                log.info("отбор C — пропуск %s (%s)", g.id, (meta or {}).get("signals"))
-                _note(f"отбор C: пропуск хоккея {g.id} · перевес {(meta or {}).get('edge')}")
-            else:
-                await broadcast(app, text, meta)
+            await _post_or_skip(app, f"{g.id}:p{period}", text, meta, "хоккея")
         state.goals_seen[(g.id, period)] = goals_in_period
         return
 
@@ -1828,36 +1853,30 @@ async def handle_basketball(app: Application, g: Game) -> None:
     if rem is not None and rem <= 0:
         return  # период закончился / перерыв — ждём следующую четверть
 
+    async def _try(key: str, update: bool) -> bool:
+        f = _basketball_forecast(app, g, period, elapsed)
+        if not f:
+            return False
+        ctx = await _match_ctx(app, g)
+        tilt = await _tilt_for(app, g, ctx)
+        mb = _market_bias(g, f, "basketball", ctx, 1.0 / max(2, periods))
+        text, meta = _basketball_text(g, f, period, periods, update=update,
+                                      tilt=tilt, mb=mb)
+        return await _post_or_skip(app, key, text, meta, "баскетбола")
+
     # 1) вход в период -> прогноз
-    if state.mark(f"{g.id}:q{period}"):
+    entry_key = f"{g.id}:q{period}"
+    if entry_key not in state.sent:
         if rem is not None and rem < 180 and elapsed > 3.0:
             log.info("баскетбол %s: пропуск догоняющей карточки (%s до конца)", g.id, g.clock)
             return
-        f = _basketball_forecast(app, g, period, elapsed)
-        if f:
-            ctx = await _match_ctx(app, g)
-            tilt = await _tilt_for(app, g, ctx)
-            mb = _market_bias(g, f, "basketball", ctx, 1.0 / max(2, periods))
-            text, meta = _basketball_text(g, f, period, periods, tilt=tilt, mb=mb)
-            if (not meta or meta.get("grade") == "C") and MIN_GRADE in ("A", "B"):
-                log.info("отбор C — пропуск %s (%s)", g.id, (meta or {}).get("signals"))
-                _note(f"отбор C: пропуск баскетбола {g.id}")
-            else:
-                await broadcast(app, text, meta)
-        return
+        if await _try(entry_key, update=False):
+            return
 
     # 2) середина периода -> одно обновление
-    if rem is not None and 0 < rem <= pm * 60 / 2 and state.mark(f"{g.id}:q{period}:mid"):
-        f = _basketball_forecast(app, g, period, elapsed)
-        if f:
-            ctx = await _match_ctx(app, g)
-            tilt = await _tilt_for(app, g, ctx)
-            mb = _market_bias(g, f, "basketball", ctx, 1.0 / max(2, periods))
-            text, meta = _basketball_text(g, f, period, periods, update=True, tilt=tilt, mb=mb)
-            if (meta or {}).get("grade") == "C" and MIN_GRADE in ("A", "B"):
-                log.info("отбор C — пропуск %s", g.id)
-            else:
-                await broadcast(app, text, meta)
+    mid_key = f"{g.id}:q{period}:mid"
+    if rem is not None and 0 < rem <= pm * 60 / 2 and mid_key not in state.sent:
+        await _try(mid_key, update=True)
 
 
 def _tennis_text(m: sources_tennis.TennisMatch, f: TennisForecast,
@@ -1971,18 +1990,11 @@ async def handle_soccer(app: Application, g: Game) -> None:
         if not tilt.ok and elapsed < 10:
             # на первой минуте статистики нет — карточка была бы гаданием
             return
-        if elapsed < 42 and state.mark(entry_key):
-            f, elapsed = await _soccer_half_forecast(app, g, half)
-            if f:
-                mb = _market_bias(g, f, "soccer", ctx, 0.5)
-                text, meta = _soccer_half_text(g, f, half, elapsed, tilt, mb)
-                if (not meta or meta.get("grade") == "C") and MIN_GRADE in ("A", "B"):
-                    log.info("отбор C — пропуск %s (%s)", g.id, (meta or {}).get("signals"))
-                    _note(f"отбор C: пропуск футбола {g.id} · "
-                          f"{(meta or {}).get('signals') or 'нет данных'} · перевес "
-                          f"{(meta or {}).get('edge')}")
-                else:
-                    await broadcast(app, text, meta)
+        f, elapsed = await _soccer_half_forecast(app, g, half)
+        if f:
+            mb = _market_bias(g, f, "soccer", ctx, 0.5)
+            text, meta = _soccer_half_text(g, f, half, elapsed, tilt, mb)
+            await _post_or_skip(app, entry_key, text, meta, "футбола")
 
     # гол в текущем тайме -> обновление
     cur = (g.home_score or 0, g.away_score or 0)
