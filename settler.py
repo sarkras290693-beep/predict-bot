@@ -98,6 +98,12 @@ def evaluate(meta: dict, h: int, a: int) -> bool:
     return False
 
 
+def _rub(v: float) -> str:
+    """Сумма в рублях с пробелами и знаком."""
+    sign = "+" if v >= 0 else "−"
+    return sign + f"{abs(v):,.0f}".replace(",", " ") + " ₽"
+
+
 def result_line(meta: dict, h: int, a: int, won: bool) -> str:
     """Итог, который дописывается в пост после окончания отрезка."""
     sport = meta.get("sport", "")
@@ -117,18 +123,31 @@ def result_line(meta: dict, h: int, a: int, won: bool) -> str:
 
     p = float(meta.get("p") or 0)
     odds = (1.0 / p) if p > 0.02 else 0.0
-    if won:
-        money = f"💵 кф {odds:.2f} → *+{odds - 1:.2f} ед.*" if odds else "💵 ставка зашла"
-        mark = f"✅ *ЗАШЛО* — {bet}"
-    else:
-        money = f"💵 кф {odds:.2f} → *−1.00 ед.*" if odds else "💵 ставка не зашла"
-        mark = f"❌ *НЕ ЗАШЛО* — {bet}"
-    return "\n".join([
-        SEP2,
-        f"🏁 *ИТОГ · {plabel}*: {detail}",
-        mark,
-        money,
-    ])
+    mark = f"✅ *ЗАШЛО* — {bet}" if won else f"❌ *НЕ ЗАШЛО* — {bet}"
+
+    legs = meta.get("legs") or []
+    if not legs:
+        if won:
+            money = f"💵 кф {odds:.2f} → *+{odds - 1:.2f} ед.*" if odds else "💵 ставка зашла"
+        else:
+            money = f"💵 кф {odds:.2f} → *−1.00 ед.*" if odds else "💵 ставка не зашла"
+        return "\n".join([SEP2, f"🏁 *ИТОГ · {plabel}*: {detail}", mark, money])
+
+    lines = [SEP2, f"🏁 *ИТОГ · {plabel}*: {detail}", mark, "💵 *По линиям:*"]
+    money_sum = 0.0
+    for i, leg in enumerate(legs):
+        lp = float(leg.get("p") or 0)
+        line = float(leg.get("line") or 0)
+        stake = float(leg.get("stake") or 0)
+        lo = (1.0 / lp) if lp > 0.02 else 0.0
+        ok = total > line
+        delta = (stake * (lo - 1.0)) if ok else -stake
+        money_sum += delta
+        tail = f" · кф {lo:.2f}" if lo else ""
+        lines.append(f"{'└' if i == len(legs) - 1 else '├'} {leg.get('name', '')} "
+                     f"больше {line:.1f} — {'✅' if ok else '❌'} {_rub(delta)}{tail}")
+    lines.append(f"💵 Итог по линиям: *{_rub(money_sum)}*")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------

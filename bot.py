@@ -31,6 +31,7 @@ from predictor import (
     forecast_hockey_period,
     forecast_soccer_half,
     pct,
+    _norm_cdf,
 )
 from sources_espn import (
     STANDINGS,
@@ -256,6 +257,17 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
             except TelegramError as e:
                 log.warning("edit %s/%s: %s", chat_id, message_id, e)
         state.register_result(meta, won)
+        # каждая линия «лестницы» — отдельный результат в статистике
+        for leg in (meta.get("legs") or []):
+            leg_line = float(leg.get("line") or 0)
+            leg_meta = dict(meta, market="total_over", line=leg_line,
+                            p=float(leg.get("p") or 0),
+                            bet_text=f"тотал {meta.get('period_label') or 'отрезка'} "
+                                     f"больше {leg_line:.1f} ({leg.get('name', '')})")
+            try:
+                state.register_result(leg_meta, (h + a) > leg_line)
+            except Exception:
+                log.exception("статистика линии %s", leg.get("name"))
         state.drop_card(key)
         log.info("итог: %s — %s (%d:%d)", key, "зашло" if won else "не зашло", h, a)
 
@@ -390,6 +402,90 @@ def _calc_block(items: list[str]) -> list[str]:
     return out
 
 
+def _money(v: float) -> str:
+    """Рубли с пробелами: 1 980 ₽."""
+    return f"{v:,.0f}".replace(",", " ") + " ₽"
+
+
+def _signed_money(v: float) -> str:
+    sign = "+" if v >= 0 else "−"
+    return sign + _money(abs(v))
+
+
+def _seg_mean(f, sport: str) -> float:
+    """Ожидаемый тотал ОТРЕЗКА целиком (с уже набранным)."""
+    if sport == "basketball":
+        return float(getattr(f, "exp_points", 0.0) or 0.0)
+    return float(getattr(f, "exp_goals", 0.0) or 0.0)
+
+
+def _total_sd(f, sport: str) -> float:
+    """Сигма тотала отрезка — как в модели, чтобы вероятности совпадали с расчётом."""
+    sd = float(getattr(f, "sd_total", 0.0) or 0.0)
+    if sd > 0:
+        return sd
+    if sport in ("hockey", "soccer"):
+        return max(0.7, math.sqrt(max(0.05, _seg_mean(f, sport))))
+    h = float(getattr(f, "home_exp", 0.0) or 0.0)
+    a = float(getattr(f, "away_exp", 0.0) or 0.0)
+    if h > 0 and a > 0:
+        return max(1.5, 0.28 * math.hypot(h, a))
+    return max(1.5, 0.20 * _seg_mean(f, sport))
+
+
+TIERS = (("safe", "🟢 надёжный", 0.12), ("mid", "🟡 средний", 0.05), ("risk", "🔴 риск", 0.0))
+
+
+def _ladder(mean: float, sd: float, step: float, stake: int) -> list[dict]:
+    """Варианты линии на одном отрезке: у очков — три, у голов — две (линии там x.5)."""
+    out: list[dict] = []
+    if step < 1.0:
+        base = math.floor(mean + 0.5) - 0.5          # ближайшая линия снизу: P чуть выше 50%
+        pairs = [("safe", "🟢 надёжный", base), ("risk", "🔴 риск", base + 1.0)]
+    else:
+        pairs = None
+    if pairs is not None:
+        for key, name, line in pairs:
+            if line <= 0:
+                line = 0.5
+            p = min(0.95, max(0.03, 1.0 - _norm_cdf(line, mean, sd)))
+            odds = 1.0 / p
+            out.append({"key": key, "name": name, "line": round(line, 1), "p": p,
+                        "odds": odds, "payout": stake * odds,
+                        "profit": stake * (odds - 1.0), "stake": stake})
+        return out
+
+    seen: set[float] = set()
+    for key, name, off in TIERS:
+        target = mean * (1.0 - off)
+        line = round(target / step) * step - 0.5
+        while line in seen:
+            line += step
+        seen.add(line)
+        p = min(0.95, max(0.03, 1.0 - _norm_cdf(line, mean, sd)))
+        odds = 1.0 / p
+        out.append({"key": key, "name": name, "line": round(line, 1), "p": p,
+                    "odds": odds, "payout": stake * odds,
+                    "profit": stake * (odds - 1.0), "stake": stake})
+    return out
+
+
+def _ladder_block(legs: list[dict], main_line: Optional[float] = None) -> list[str]:
+    """Блок «варианты на сумму» — три линии с вероятностью, кф и выплатой."""
+    if not legs:
+        return []
+    stake = legs[0].get("stake") or config.STAKE_RUB
+    out = ["", f"💵 *ВАРИАНТЫ НА {_money(stake)}* · тотал отрезка"]
+    for i, leg in enumerate(legs):
+        last = i == len(legs) - 1
+        same = main_line is not None and abs(leg["line"] - main_line) < 1e-6
+        tail = " ← как в ставке выше" if same else ""
+        out.append(f"{'└' if last else '├'} {leg['name']} · больше {leg['line']:.1f} · "
+                   f"{pct(leg['p'])} · кф {leg['odds']:.2f} → *{_money(leg['payout'])}*{tail}")
+    out.append("_кф и выплата — по вероятности модели; в конторе цифры будут чуть скромнее_")
+    return out
+
+
 def _pick_block(pick: str, p: float, short: str,
                 alts: list[tuple[str, float, str]]) -> list[str]:
     if not pick:
@@ -455,6 +551,10 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
 
     lines += _pick_block(pick, p_pick, short, alts)
+    legs = _ladder(_seg_mean(f, "hockey"), _total_sd(f, "hockey"), 0.5, config.STAKE_RUB)
+    if pick_meta:
+        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+    lines += _ladder_block(legs, (pick_meta or {}).get("line"))
     items = []
     if f.scored:
         items.append(f"Ждём голов за остаток {gen}: ~{f.exp_remaining:.2f} "
@@ -497,6 +597,10 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
                   f"{g.home} {score} {g.away}",
                   [f"⏱ В периоде {goals_in_period[0]}:{goals_in_period[1]}", _lead_line(g)])
     lines += _pick_block(pick, p_pick, short, alts)
+    legs = _ladder(_seg_mean(f, "hockey"), _total_sd(f, "hockey"), 0.5, config.STAKE_RUB)
+    if pick_meta:
+        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+    lines += _ladder_block(legs, (pick_meta or {}).get("line"))
     lines += _calc_block([
         f"Ещё гол: {pct(p_any)} · ждём ещё ~{f.exp_remaining:.2f}",
         f"Тотал {gen} > {scored + 1.5:.1f}: {pct(p_total)}",
@@ -561,6 +665,10 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
 
     lines += _pick_block(pick, p_pick, short, alts)
+    legs = _ladder(_seg_mean(f, "basketball"), _total_sd(f, "basketball"), 1.0, config.STAKE_RUB)
+    if pick_meta:
+        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+    lines += _ladder_block(legs, (pick_meta or {}).get("line"))
     clock = g.clock or ""
     window_label = (f"Очки за остаток ({clock})" if f.remaining_min < 5.0 and clock
                     else "Очки в ближ. 5 мин")
@@ -601,6 +709,10 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float) ->
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
 
     lines += _pick_block(pick, p_pick, short, alts)
+    legs = _ladder(_seg_mean(f, "soccer"), _total_sd(f, "soccer"), 0.5, config.STAKE_RUB)
+    if pick_meta:
+        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+    lines += _ladder_block(legs, (pick_meta or {}).get("line"))
     lines += _calc_block([
         f"Ждём голов в {h_prep} тайме: {f.exp_goals:.2f}",
         f"Гол в тайме: {pct(f.p_any_goal)}",
@@ -629,6 +741,10 @@ def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
     lines = _head("🚨", g.league_ru, f"гол в {h} тайме", "",
                   f"{g.home} {score} {g.away}", [_lead_line(g)])
     lines += _pick_block(pick, p_pick, short, alts)
+    legs = _ladder(_seg_mean(f, "soccer"), _total_sd(f, "soccer"), 0.5, config.STAKE_RUB)
+    if pick_meta:
+        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+    lines += _ladder_block(legs, (pick_meta or {}).get("line"))
     lines += _calc_block([
         f"Ждём ещё голов: ~{f.exp_remaining:.2f}",
         f"Ещё гол: {pct(p_any_rem)}",

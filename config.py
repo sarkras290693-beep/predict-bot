@@ -171,6 +171,8 @@ HALF_MINUTES = 45.0
 
 # --- Служебное -------------------------------------------------------------
 # Во сколько по Москве публиковать сводку дня (итоги, проходимость, ROI)
+STAKE_RUB = int(os.environ.get("STAKE_RUB", "1500"))   # «эталонная» ставка для расчёта выигрыша в карточках
+
 SUMMARY_HOUR = int(os.environ.get("SUMMARY_HOUR", "10"))
 SUMMARY_MINUTE = int(os.environ.get("SUMMARY_MINUTE", "0"))
 SUMMARY_TZ = os.environ.get("SUMMARY_TZ", "Europe/Moscow")
