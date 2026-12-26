@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from typing import Any, Optional
 
 # какие рынки можно закрыть по счёту отрезка (остальные просто снимаем)
-SETTLEABLE = {"total_over", "it_home_over", "it_away_over", "home_more",
+SETTLEABLE = {"total_over", "total_under", "it_home_over", "it_away_over", "home_more",
               "away_more", "both_min", "goal_in_period", "btts"}
 
 
@@ -30,6 +30,8 @@ def _plural(n: int, one_: str, few: str, many: str) -> str:
 
 def unit_word(sport: str, n: int) -> str:
     """«1 очко / 3 очка / 5 очков», «1 гол / 2 гола / 5 голов»."""
+    if sport == "corners":
+        return _plural(n, "угловой", "угловых", "угловых")
     if sport == "basketball":
         return _plural(n, "очко", "очка", "очков")
     if sport == "tennis":
@@ -83,6 +85,8 @@ def evaluate(meta: dict, h: int, a: int) -> bool:
     line = float(meta.get("line") or 0.0)
     if m == "total_over":
         return (h + a) > line
+    if m == "total_under":
+        return (h + a) < line
     if m == "it_home_over":
         return h > line
     if m == "it_away_over":
@@ -109,6 +113,8 @@ def _rub(v: float) -> str:
 def result_line(meta: dict, h: int, a: int, won: bool) -> str:
     """Итог, который дописывается в пост после окончания отрезка."""
     sport = meta.get("sport", "")
+    if meta.get("unit"):                     # «угловые» считаем своими словами
+        sport = meta["unit"]
     unit = unit_word(sport, h + a)
     plabel = (meta.get("period_label") or "отрезка")
     bet = meta.get("bet_text") or "ставка"
