@@ -104,7 +104,30 @@ class BotState:
 
     # --- карточки и статистика -------------------------------------------
     def add_card(self, key: str, meta: dict, text: str, refs: list) -> None:
-        self.cards[key] = {"meta": meta, "text": text, "refs": refs, "ts": time.time()}
+        """Запомнить карточку, чтобы потом дописать в неё итог.
+
+        Одна и та же ставка может публиковаться несколько раз (вход в отрезок и
+        обновление после гола) — храним ВСЕ посты, иначе часть из них остаётся
+        без итога.
+        """
+        cur = self.cards.get(key) or {}
+        texts = dict(cur.get("texts") or {})
+        if not texts and cur.get("text"):
+            for chat_id, message_id in cur.get("refs") or []:
+                texts[f"{chat_id}:{message_id}"] = cur["text"]
+        for chat_id, message_id in refs:
+            texts[f"{chat_id}:{message_id}"] = text
+        all_refs = list(cur.get("refs") or [])
+        for r in refs:
+            if list(r) not in [list(x) for x in all_refs]:
+                all_refs.append(list(r))
+        self.cards[key] = {
+            "meta": cur.get("meta") or meta,
+            "text": (cur.get("text") or text),
+            "texts": texts,
+            "refs": all_refs,
+            "ts": cur.get("ts") or time.time(),
+        }
         _save_json(config.DATA_DIR / "cards.json", self.cards)
 
     def drop_card(self, key: str) -> None:
@@ -286,6 +309,36 @@ def _register_card_result(state: BotState, meta: dict, won: bool, total: int) ->
             log.exception("статистика линии %s", leg.get("name"))
 
 
+async def _append_itog(app: Application, card: dict, tail: str, key: str) -> bool:
+    """Дописать итог во ВСЕ посты карточки. Возвращает True, если хоть один обновлён."""
+    texts = card.get("texts") or {}
+    refs = card.get("refs") or []
+    done = 0
+    for chat_id, message_id in refs:
+        base = texts.get(f"{chat_id}:{message_id}") or card.get("text") or ""
+        new_text = (base + "\n\n" + tail) if base else tail
+        for mode in ("Markdown", None):
+            try:
+                await app.bot.edit_message_text(chat_id=chat_id, message_id=int(message_id),
+                                                text=_cut(new_text), parse_mode=mode)
+                done += 1
+                break
+            except TelegramError as e:
+                msg = str(e)
+                if "not modified" in msg.lower():
+                    done += 1
+                    break
+                log.warning("правка %s/%s (%s): %s", chat_id, message_id, mode, msg)
+                _note(f"правка поста {message_id} не удалась: {msg[:70]}")
+    if not done and refs:
+        card["tries"] = int(card.get("tries") or 0) + 1
+        if card["tries"] >= 5:
+            _note(f"итог не удалось дописать за 5 попыток: {key}")
+            return True          # сдаёмся, чтобы карточка не висела вечно
+        return False
+    return True
+
+
 async def settle_open_cards(app: Application, games: list[Game]) -> None:
     """Закрыть карточки, чьи отрезки уже закончились: дописать итог в пост."""
     state: BotState = app.bot_data["state"]
@@ -310,6 +363,12 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
         if not final and meta.get("sport") == "hockey" \
                 and "перерыв" in (g.status_text or "").lower():
             final = True          # КХЛ: перерыв между периодами = отрезок закончился
+        if not final and meta.get("sport") == "soccer" and period == 1:
+            st = (g.status_text or "").lower()
+            secs = g.ref.get("clock_secs")
+            if "ht" in st or "halftime" in st or "перерыв" in st \
+                    or (secs and float(secs) >= 46 * 60):
+                final = True      # перерыв в футболе = 1-й тайм закончился
         if not final:
             continue
         pts = settler.period_points(g, period)
@@ -326,14 +385,8 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
         h, a = pts
         won = settler.evaluate(meta, h, a)
         tail = settler.result_line(meta, h, a, won)
-        new_text = (card.get("text") or "") + "\n\n" + tail
-        for chat_id, message_id in card.get("refs") or []:
-            try:
-                await app.bot.edit_message_text(
-                    chat_id=chat_id, message_id=int(message_id),
-                    text=_cut(new_text), parse_mode="Markdown")
-            except TelegramError as e:
-                log.warning("edit %s/%s: %s", chat_id, message_id, e)
+        if not await _append_itog(app, card, tail, key):
+            continue          # не смогли обновить посты — попробуем на следующем скане
         _register_card_result(state, meta, won, h + a)
         state.drop_card(key)
         log.info("итог: %s — %s (%d:%d)", key, "зашло" if won else "не зашло", h, a)
@@ -1158,13 +1211,8 @@ async def settle_tennis_cards(app: Application, matches: list) -> None:
         total = p1_total + p2_total
         won = total > float(meta.get("line") or 0)
         tail = settler.result_line(meta, p1_total, p2_total, won)
-        new_text = (card.get("text") or "") + "\n\n" + tail
-        for chat_id, message_id in card.get("refs") or []:
-            try:
-                await app.bot.edit_message_text(chat_id=chat_id, message_id=int(message_id),
-                                                text=_cut(new_text), parse_mode="Markdown")
-            except TelegramError as e:
-                log.warning("tennis edit %s/%s: %s", chat_id, message_id, e)
+        if not await _append_itog(app, card, tail, key):
+            continue
         _register_card_result(state, meta, won, total)
         state.drop_card(key)
         log.info("итог теннис: %s — %s (%d геймов)", key, "зашло" if won else "не зашло", total)
