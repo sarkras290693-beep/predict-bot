@@ -509,18 +509,18 @@ def _corners_card(g: Game, cf: dict, tilt: signals.Tilt) -> tuple[str, dict]:
     line, p_sel = None, 0.0
     cand = math.floor(exp - 0.35 * sd) + 0.5
     while cand <= exp + 1.5:
-        p = 1.0 - _norm_cdf(cand, exp, sd)
+        p = _prob_over(cand, exp, sd, True)
         if 0.50 <= p <= min(0.66, _P_CAP):
             line, p_sel = cand, p
             break
         cand += 0.5
     if line is None:
         line = math.floor(exp - 0.5 * sd) + 0.5
-        p_sel = 1.0 - _norm_cdf(line, exp, sd)
+        p_sel = _prob_over(line, exp, sd, True)
     legs: list[dict] = []
     for name, off in (("🟢 надёжный", -1.0), ("🟡 средний", 0.0), ("🔴 риск", 1.0)):
         ln = max(0.5, line + off)
-        pp = min(0.95, max(0.03, 1.0 - _norm_cdf(ln, exp, sd)))
+        pp = min(0.95, max(0.03, _prob_over(ln, exp, sd, True)))
         odds = (1.0 / pp) if pp > 0.02 else 0.0
         if odds and odds < MIN_ODDS - 1e-9:
             continue                       # мелкий кэф не показываем
@@ -546,7 +546,7 @@ def _corners_card(g: Game, cf: dict, tilt: signals.Tilt) -> tuple[str, dict]:
     lines += _ladder_block(legs, line, title="тотал угловых")
     lines += _calc_block(_selection_line(meta) + [
         f"Ждём всего угловых: {exp:.1f} (уже {cf['so_far']:.0f} + ~{exp - cf['so_far']:.1f})",
-        f"ТБ {line:.1f}: {pct(p_sel)} · ТБ {line + 1:.1f}: {pct(1.0 - _norm_cdf(line + 1, exp, sd))}",
+        f"ТБ {line:.1f}: {pct(p_sel)} · ТБ {line + 1:.1f}: {pct(_prob_over(line + 1, exp, sd, True))}",
         f"Темп {cf['rate']:.2f}/мин · приор лиги 10.5 · разброс ±{sd:.1f}",
     ])
     lines += ["", DISCLAIMER]
@@ -793,7 +793,7 @@ def _market_bias(g: Game, f, sport: str, ctx: dict, seg_share: float) -> Optiona
     mean = _seg_mean(f, sport)
     sd = _total_sd(f, sport)
     book_seg = float(odds["line"]) * seg_share
-    p_seg = min(0.95, max(0.05, 1.0 - _norm_cdf(book_seg, mean, sd)))
+    p_seg = min(0.95, max(0.05, _prob_over(book_seg, mean, sd, _is_count(sport))))
     edge = max(-0.25, min(0.25, p_seg - 0.5))
     return {"book_line": float(odds["line"]), "book_seg": book_seg, "p_seg": p_seg,
             "edge": edge, "over": odds.get("over"), "under": odds.get("under"),
@@ -815,10 +815,11 @@ def _market_line(mb: Optional[dict]) -> list[str]:
             f"модель {mb['p_seg'] * 100:.0f}% на больше → перевес {mb['edge'] * 100:+.0f}% на {side}"]
 
 
-def _under_legs(mean: float, sd: float, step: float, stake: int) -> list[dict]:
+def _under_legs(mean: float, sd: float, step: float, stake: int,
+                discrete: bool = False) -> list[dict]:
     """Варианты линии на «меньше»: линии выше ожидания, кэфы тоже не ниже MIN_ODDS."""
     specs = OVER_SPECS_TWO if step < 1.0 else OVER_SPECS_THREE
-    return _legs_by_prob(mean, sd, step, stake, specs, under=True)
+    return _legs_by_prob(mean, sd, step, stake, specs, under=True, discrete=discrete)
 
 
 async def _tilt_for(app: Application, g: Game, ctx: Optional[dict] = None) -> signals.Tilt:
@@ -864,7 +865,7 @@ def _grade(p: float, p_base: float, tilt: signals.Tilt, gap: float,
     need_gap = 0.28 if p < 0.45 else 0.40
     if tilt.ok and p >= 0.45 and gap >= need_gap and strong and (p - p_base) >= -0.02:
         return "A"
-    if p >= 0.46 or (p >= 0.36 and (edge is None or edge >= 0.02)):
+    if p >= 0.46 or (p >= 0.33 and (edge is None or edge >= 0.02)):
         return "B"                     # у жирных линий нужен перевес против конторы
     return "C"
 
@@ -883,13 +884,14 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
     mean = _seg_mean(f, sport)
     sd = _total_sd(f, sport)
     p_base = float((pick_meta or {}).get("p") or (legs[len(legs) // 2]["p"] if legs else 0.0))
+    discrete = _is_count(sport)
     min_under = 25.0 if sport == "basketball" else 1.0
     under = (bool(mb) and mb.get("edge") is not None and mb["edge"] <= -0.10
              and mean >= min_under)      # на пустом отрезке «меньше» играть нечем
     if tilt.ok:
         mean = max(0.0, scored + max(0.0, mean - scored) * tilt.k)
 
-    legs = (_under_legs if under else _ladder)(mean, sd, step, config.STAKE_RUB)
+    legs = (_under_legs if under else _ladder)(mean, sd, step, config.STAKE_RUB, discrete)
     legs = [l for l in legs if l["odds"] >= MIN_ODDS - 1e-9]
     if not legs:
         return [], {}, "C"                  # ни один вариант не даёт нужный кэф
@@ -898,7 +900,8 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
     p_adj = 0.0
     if not under and pick_meta and float(pick_meta.get("p") or 0) > 0.02:
         cand_line = float(pick_meta.get("line") or 0)
-        cand_p = min(0.95, max(0.03, 1.0 - _norm_cdf(cand_line, mean, sd)))
+        cand_p = (min(0.95, max(0.03, _prob_under(cand_line, mean, sd, discrete))) if under
+                  else min(0.95, max(0.03, _prob_over(cand_line, mean, sd, discrete))))
         if (1.0 / cand_p) >= MIN_ODDS - 1e-9:
             line, p_adj = cand_line, cand_p
     if line is None:
@@ -1106,19 +1109,68 @@ def _total_sd(f, sport: str) -> float:
 TIERS = (("safe", "🟢 надёжный", 0.12), ("mid", "🟡 средний", 0.05), ("risk", "🔴 риск", 0.0))
 
 
+def _nb_cdf(k: int, mean: float, sd: float) -> float:
+    """P(X ≤ k) для счётного тотала: пуассон или отрицательное биномиальное.
+
+    На голах (среднее 1.3) нормальное приближение завышает «больше» на 5–8 п.п. —
+    поэтому считаем честно по дискретному распределению, подобранному под среднее и сигму.
+    """
+    if k < 0:
+        return 0.0
+    if k > 200:
+        return 1.0
+    mean = max(1e-6, mean)
+    var = sd * sd
+    if var <= mean * 1.02:                     # почти пуассон
+        total, term = 0.0, math.exp(-mean)
+        for i in range(k + 1):
+            if i:
+                term *= mean / i
+            total += term
+        return min(1.0, max(0.0, total))
+    r = mean * mean / (var - mean)             # отрицательное биномиальное
+    pp = r / (r + mean)
+    q = 1.0 - pp
+    total, term = 0.0, math.exp(r * math.log(pp))
+    for i in range(k + 1):
+        if i:
+            term *= (i + r - 1.0) / i * q
+        total += term
+    return min(1.0, max(0.0, total))
+
+
+def _prob_over(line: float, mean: float, sd: float, discrete: bool = False) -> float:
+    """Вероятность «больше линии» — дискретно для голов и угловых."""
+    if discrete:
+        return min(0.99, max(0.01, 1.0 - _nb_cdf(int(math.floor(line)), mean, sd)))
+    return min(0.99, max(0.01, 1.0 - _norm_cdf(line, mean, sd)))
+
+
+def _prob_under(line: float, mean: float, sd: float, discrete: bool = False) -> float:
+    if discrete:
+        return min(0.99, max(0.01, _nb_cdf(int(math.floor(line)), mean, sd)))
+    return min(0.99, max(0.01, _norm_cdf(line, mean, sd)))
+
+
+def _is_count(sport: str) -> bool:
+    """Голы и угловые — счётные величины: для них считаем дискретно."""
+    return sport in ("soccer", "hockey")
+
+
 def _q(p: float) -> float:
     """Обратная функция нормального распределения (квантиль)."""
     return statistics.NormalDist().inv_cdf(min(0.999, max(0.001, p)))
 
 
-def _line_for(mean: float, sd: float, step: float, target: float, under: bool) -> float:
+def _line_for(mean: float, sd: float, step: float, target: float, under: bool,
+             discrete: bool = False) -> float:
     """Линия, при которой вероятность ставки равна target (с учётом шага линий)."""
     s = 1.0 if step < 1.0 else step          # у голов линии только x.5
     lo = 0.30 if step < 1.0 else 0.42        # у голов линии редкие: допускаем более жирные
     x = mean + sd * _q(target if under else 1.0 - target)
     for _ in range(12):
         line = (math.ceil(x / s) * s - 0.5) if under else (math.floor(x / s) * s + 0.5)
-        p = _norm_cdf(line, mean, sd) if under else 1.0 - _norm_cdf(line, mean, sd)
+        p = _prob_under(line, mean, sd, discrete) if under else _prob_over(line, mean, sd, discrete)
         if p > _P_CAP:                       # кэф ниже минимума — отодвигаем линию дальше
             x += -s if under else s
             continue
@@ -1130,22 +1182,25 @@ def _line_for(mean: float, sd: float, step: float, target: float, under: bool) -
 
 
 def _legs_by_prob(mean: float, sd: float, step: float, stake: int,
-                  specs: list[tuple[str, str, float]], under: bool = False) -> list[dict]:
+                  specs: list[tuple[str, str, float]], under: bool = False,
+                  discrete: bool = False) -> list[dict]:
     """Лестница линий: каждая ступень — своя вероятность и свой кэф (не ниже MIN_ODDS)."""
     out: list[dict] = []
     seen: set[float] = set()
     s = 1.0 if step < 1.0 else step
     for key, name, target in specs:
-        line = _line_for(mean, sd, step, target, under)
+        line = _line_for(mean, sd, step, target, under, discrete)
         while line in seen:                 # ступени не должны совпадать
             line = line - s if under else line + s
         if line <= 0:
             continue
-        p = _norm_cdf(line, mean, sd) if under else 1.0 - _norm_cdf(line, mean, sd)
+        p = _prob_under(line, mean, sd, discrete) if under else _prob_over(line, mean, sd, discrete)
         p = min(0.95, max(0.03, p))
         odds = 1.0 / p
         if odds < MIN_ODDS - 1e-9 or p < 0.28:
             continue                       # мелкий кэф или совсем лотерея
+        name = ("🟢 надёжный" if p >= 0.60 else "🟡 средний" if p >= 0.52
+                else "🟠 пожирнее" if p >= 0.45 else "🔴 риск")
         seen.add(line)
         out.append({"key": key, "name": name, "line": round(line, 1), "p": p,
                     "odds": odds, "payout": stake * odds,
@@ -1158,10 +1213,11 @@ OVER_SPECS_THREE = [("safe", "🟢 надёжный", 0.64), ("mid", "🟡 ср�
                     ("risk", "🔴 риск", 0.46)]
 
 
-def _ladder(mean: float, sd: float, step: float, stake: int) -> list[dict]:
+def _ladder(mean: float, sd: float, step: float, stake: int,
+            discrete: bool = False) -> list[dict]:
     """Варианты линии на «больше»: у очков — три, у голов — две (линии там x.5)."""
     specs = OVER_SPECS_TWO if step < 1.0 else OVER_SPECS_THREE
-    return _legs_by_prob(mean, sd, step, stake, specs)
+    return _legs_by_prob(mean, sd, step, stake, specs, discrete=discrete)
 
 
 def _ladder_block(legs: list[dict], main_line: Optional[float] = None,
@@ -1184,6 +1240,7 @@ def _ladder_block(legs: list[dict], main_line: Optional[float] = None,
 
 def _pick_block(pick: str, p: float, short: str,
                 alts: list[tuple[str, float, str]]) -> list[str]:
+    alts = [a for a in (alts or []) if a[1] > 0.02 and 1.0 / a[1] >= MIN_ODDS - 1e-9]
     if not pick:
         best = sorted(alts, key=lambda x: -x[1])[:2]
         lines = ["", "🎯 *БЕРЁМ: ПРОПУСК*",
@@ -1405,7 +1462,8 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
                     else "Очки в ближ. 5 мин")
     lines += _calc_block(_selection_line(pick_meta) + _market_line(mb) + [
         exp_line,
-        f"Тотал > {f.line_low:.1f}: {pct(f.p_over_low)} · > {f.line_high:.1f}: {pct(f.p_over_high)}",
+        f"Тотал > {f.line_low:.1f}: {pct(_prob_over(f.line_low, _seg_mean(f, 'hockey'), _total_sd(f, 'hockey'), True))} · "
+        f"> {f.line_high:.1f}: {pct(_prob_over(f.line_high, _seg_mean(f, 'hockey'), _total_sd(f, 'hockey'), True))}",
         f"Каждая наберёт {f.team_line:.0f}+: {pct(f.p_both_min)}",
         f"🏠 {g.home}: ждём {f.home_exp:.0f} · ИТБ {f.home_line:.1f} — {pct(f.p_home_over)}",
         f"✈️ {g.away}: ждём {f.away_exp:.0f} · ИТБ {f.away_line:.1f} — {pct(f.p_away_over)}",
@@ -1479,10 +1537,13 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float,
     lines += _pick_block(pick, p_pick, short, alts)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
                            under=((pick_meta or {}).get("market") == "total_under"))
+    smean = _seg_mean(f, "soccer")
+    ssd = _total_sd(f, "soccer")
     lines += _calc_block(_selection_line(pick_meta) + _market_line(mb) + [
         f"Ждём голов в {h_prep} тайме: {f.exp_goals:.2f}",
         f"Гол в тайме: {pct(f.p_any_goal)}",
-        f"Тотал тайма > 1.5: {pct(f.p_over_1_5)}",
+        f"Тотал тайма > 1.5: {pct(_prob_over(1.5, smean, ssd, True))} · "
+        f"< 1.5: {pct(_prob_under(1.5, smean, ssd, True))}",
         f"Забьёт каждая команда: {pct(f.p_btts)}",
         f"⚡ Гол в ближ. 5 мин: {pct(f.p_goal_next_5)} · 10 мин: {pct(f.p_goal_next_10)}",
     ])
@@ -1713,14 +1774,18 @@ async def handle_hockey(app: Application, g: Game) -> None:
         return  # КХЛ: перерыв между периодами
 
     # 1) вход в период -> прогноз на этот период
-    if state.mark(f"{g.id}:p{period}"):
+    if f"{g.id}:p{period}" not in state.sent:
         if rem is not None and rem < 180 and elapsed > 2.0:
             log.info("хоккей %s: пропуск догоняющей карточки (%s до конца)", g.id, g.clock)
             return
+        ctx = await _match_ctx(app, g)
+        tilt = await _tilt_for(app, g, ctx)
+        if not tilt.ok and elapsed < 4:
+            return                     # нет ни бросков, ни времени — ждём
+        if not state.mark(f"{g.id}:p{period}"):
+            return
         f = _hockey_forecast(app, g, period, elapsed, periods)
         if f:
-            ctx = await _match_ctx(app, g)
-            tilt = await _tilt_for(app, g, ctx)
             mb = _market_bias(g, f, "hockey", ctx, 1.0 / 3.0)
             text, meta = _hockey_period_text(g, f, period, periods, tilt, mb)
             if (not meta or meta.get("grade") == "C") and MIN_GRADE in ("A", "B"):
@@ -1898,20 +1963,24 @@ async def handle_soccer(app: Application, g: Game) -> None:
     entry_key = f"{g.id}:h{half}"
     elapsed = _soccer_elapsed(g, half)
 
-    if elapsed < 42 and state.mark(entry_key):
-        f, elapsed = await _soccer_half_forecast(app, g, half)
-        if f:
-            ctx = await _match_ctx(app, g)
-            tilt = await _tilt_for(app, g, ctx)
-            mb = _market_bias(g, f, "soccer", ctx, 0.5)
-            text, meta = _soccer_half_text(g, f, half, elapsed, tilt, mb)
-            if (not meta or meta.get("grade") == "C") and MIN_GRADE in ("A", "B"):
-                log.info("отбор C — пропуск %s (%s)", g.id, (meta or {}).get("signals"))
-                _note(f"отбор C: пропуск футбола {g.id} · "
-                      f"{(meta or {}).get('signals') or 'нет данных'} · перевес "
-                      f"{(meta or {}).get('edge')}")
-            else:
-                await broadcast(app, text, meta)
+    if elapsed < 42 and entry_key not in state.sent:
+        ctx = await _match_ctx(app, g)
+        tilt = await _tilt_for(app, g, ctx)
+        if not tilt.ok and elapsed < 10:
+            # на первой минуте статистики нет — карточка была бы гаданием
+            return
+        if elapsed < 42 and state.mark(entry_key):
+            f, elapsed = await _soccer_half_forecast(app, g, half)
+            if f:
+                mb = _market_bias(g, f, "soccer", ctx, 0.5)
+                text, meta = _soccer_half_text(g, f, half, elapsed, tilt, mb)
+                if (not meta or meta.get("grade") == "C") and MIN_GRADE in ("A", "B"):
+                    log.info("отбор C — пропуск %s (%s)", g.id, (meta or {}).get("signals"))
+                    _note(f"отбор C: пропуск футбола {g.id} · "
+                          f"{(meta or {}).get('signals') or 'нет данных'} · перевес "
+                          f"{(meta or {}).get('edge')}")
+                else:
+                    await broadcast(app, text, meta)
 
     # гол в текущем тайме -> обновление
     cur = (g.home_score or 0, g.away_score or 0)
