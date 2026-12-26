@@ -556,6 +556,12 @@ def _pick_block(pick: str, p: float, short: str,
     return lines
 
 
+def _clock_is_time(clock: str) -> bool:
+    """«12:34» — да, «1-й период» — нет."""
+    parts = (clock or "").strip().split(":")
+    return len(parts) == 2 and all(p.strip().isdigit() for p in parts)
+
+
 def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
                         periods: dict[int, tuple[int, int]]) -> str:
     nom = _period_nom(period, "hockey")
@@ -570,7 +576,7 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
         subs.append(f"⏱ В периоде {gp[0]}:{gp[1]}")
     if f.note:
         subs.append(f"ℹ️ _{f.note}_")
-    tail = f"осталось {g.clock}" if (g.clock and not f.note) else ""
+    tail = f"осталось {g.clock}" if (g.clock and _clock_is_time(g.clock) and not f.note) else ""
     score = g.score_str.replace(":", " : ")
     lines = _head("🏒", g.league_ru, nom, tail, f"{g.home} {score} {g.away}", subs)
 
@@ -990,6 +996,8 @@ async def handle_hockey(app: Application, g: Game) -> None:
     rem = _period_remaining_secs(g)
     if rem is not None and rem <= 0:
         return  # период закончился / перерыв — карточку не публикуем, ждём следующий
+    if "перерыв" in (g.status_text or "").lower():
+        return  # КХЛ: перерыв между периодами
 
     # 1) вход в период -> прогноз на этот период
     if state.mark(f"{g.id}:p{period}"):
@@ -1258,9 +1266,12 @@ async def scan(app: Application) -> None:
                 log.warning("tennis: %s", e)
 
         state.last_games = games
+        live_n = sum(1 for g in games if g.state == "live")
+        khl_n = sum(1 for g in games if g.source == "khl")
         log.info("скан: %d матчей, живых %d, теннис: %d (в игре %d)",
-                 len(games), sum(1 for g in games if g.state == "live"),
-                 len(tennis), sum(1 for m in tennis if m.state == "in"))
+                 len(games), live_n, len(tennis), sum(1 for m in tennis if m.state == "in"))
+        _note("скан: %d матчей, живых %d, кхл %d, теннис %d (в игре %d)" % (
+            len(games), live_n, khl_n, len(tennis), sum(1 for m in tennis if m.state == "in")))
 
         # закрываем карточки, чьи отрезки закончились: дописываем итог в пост
         try:

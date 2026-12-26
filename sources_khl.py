@@ -130,23 +130,21 @@ class KhlClient:
         # текущий период: из online.scP (ключи "1","2","3") — сыгранные периоды
         period: Optional[int] = None
         if state == "live":
-            played = 0
-            for k in ("1", "2", "3"):
-                v = sc_p.get(k)
-                # завершённый период имеет вид "x:y" (в т.ч. "0:0")
-                if isinstance(v, str) and ":" in v:
-                    played += 1
-            # если статус прямо говорит о периоде
-            m = re.search(r"(\d)\s*[-–—]?\s*(?:период|тайм)", status_text, re.I)
-            if m:
-                period = int(m.group(1))
-            elif re.search(r"\b(?:овертайм|ОТ|OT)\b", status_text, re.I):
+            low = status_text.lower()
+            # scP содержит и текущий период: {"1": "0:0"} = идёт 1-й
+            played = sum(1 for k in ("1", "2", "3")
+                         if isinstance(sc_p.get(k), str) and ":" in sc_p.get(k))
+            m = re.search(r"(\d)\s*[-–—]?\s*[йя]?\s*(?:период|тайм)", status_text, re.I)
+            if "буллит" in low:
                 period = 4
-            elif "перерыв" in status_text.lower():
-                # перерыв после периода `played`
-                period = max(1, played)
+            elif re.search(r"овертайм|\bот\b", low):
+                period = 4
+            elif m:
+                period = max(1, min(4, int(m.group(1))))
+            elif "перерыв" in low:
+                period = max(1, played)          # период закончился, идёт перерыв
             else:
-                period = min(played + 1, 4)
+                period = max(1, min(4, played))  # текущий период = сколько уже в scP
         elif state == "post":
             period = None
 
