@@ -196,6 +196,15 @@ def add_result(day: dict, meta: dict, won: bool) -> dict:
     if won:
         sp["won"] += 1
         sp["returned"] += odds
+    # отдельно считаем качество отбора: видно, какие оценки реально заходят
+    grade = meta.get("grade") or "—"
+    bg = d.setdefault("by_grade", {}).setdefault(
+        grade, {"cards": 0, "won": 0, "staked": 0.0, "returned": 0.0})
+    bg["cards"] += 1
+    bg["staked"] += 1.0
+    if won:
+        bg["won"] += 1
+        bg["returned"] += odds
     return d
 
 
@@ -268,6 +277,20 @@ def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ") -> str
     if parts:
         lines += ["", "🧩 *По видам спорта*"] + [f"├ {p}" if i < len(parts) - 1 else f"└ {p}"
                                                 for i, p in enumerate(parts)]
+
+    bg = day.get("by_grade") or {}
+    grades = [("A", "🟢 A — берём"), ("B", "🟡 B — рабочие"), ("C", "🔴 C — пропуск")]
+    gparts = []
+    for key, label in grades:
+        gsp = bg.get(key)
+        if not gsp or not gsp.get("cards"):
+            continue
+        share = gsp["won"] / gsp["cards"] * 100.0
+        r = (gsp["returned"] - gsp["staked"]) / gsp["staked"] * 100.0 if gsp["staked"] else 0.0
+        gparts.append(f"{label}: {gsp['won']}/{gsp['cards']} · {share:.0f}% · ROI {r:+.0f}%")
+    if gparts:
+        lines += ["", "🎚 *По отбору*"] + [f"├ {p}" if i < len(gparts) - 1 else f"└ {p}"
+                                          for i, p in enumerate(gparts)]
 
     if total["cards"] > day["cards"]:
         lines += ["", "📚 *За всё время*"] + block(total)

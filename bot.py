@@ -32,6 +32,7 @@ import config
 import fixtures
 import settler
 import sources_tennis
+import signals
 from predictor import (
     QuarterForecast,
     SegmentForecast,
@@ -473,6 +474,92 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
 # Форматирование
 # ---------------------------------------------------------------------------
 
+MIN_GRADE = getattr(config, "MIN_GRADE", "B")      # какие карточки публикуем
+
+
+async def _tilt_for(app: Application, g: Game) -> signals.Tilt:
+    """Сигналы матча (удары, угловые, броски, процент) — с защитой от ошибок."""
+    session: aiohttp.ClientSession = app.bot_data.get("http")
+    if session is None:
+        return signals.Tilt()
+    try:
+        if g.sport == "soccer":
+            mins = 0.0
+            secs = g.ref.get("clock_secs")
+            if secs:
+                mins = float(secs) / 60.0
+            else:
+                digits = ""
+                for ch in g.clock or "":
+                    if ch.isdigit():
+                        digits += ch
+                    elif digits:
+                        break
+                mins = float(digits or 0)
+            return await signals.soccer_tilt(session, g, mins)
+        if g.sport == "hockey":
+            return await signals.hockey_tilt(session, g)
+        if g.sport == "basketball":
+            return await signals.basketball_tilt(session, g)
+    except Exception as e:
+        log.debug("сигналы %s: %s", g.id, e)
+    return signals.Tilt()
+
+
+def _grade(p: float, p_base: float, tilt: signals.Tilt, gap: float) -> str:
+    """A — сигналы и модель согласны и запас большой; B — рабочий; C — не берём."""
+    if p < 0.47:
+        return "C"
+    if tilt.ok and p >= 0.55 and gap >= 0.40 and (p - p_base) >= -0.02:
+        return "A"
+    if p >= 0.50:
+        return "B"
+    return "C"
+
+
+def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
+                     tilt: signals.Tilt, scored: float = 0.0,
+                     meta_factory=None) -> tuple[list[dict], dict, str]:
+    """Пересчитывает линии под сигналы матча и ставит оценку отбора (A/B/C)."""
+    tilt = tilt or signals.Tilt()
+    if not legs:
+        return legs, pick_meta, "C"
+    if not pick_meta and meta_factory is not None:
+        safe = legs[0]
+        pick_meta = meta_factory(float(safe["line"]), float(safe["p"]))
+    mean = _seg_mean(f, sport)
+    sd = _total_sd(f, sport)
+    p_base = float((pick_meta or {}).get("p") or legs[len(legs) // 2]["p"])
+    if tilt and tilt.ok:
+        mean_adj = max(0.0, scored + max(0.0, mean - scored) * tilt.k)
+        if abs(mean_adj - mean) > 0.05:
+            step = 0.5 if sport in ("hockey", "soccer") else 1.0
+            legs = _ladder(mean_adj, sd, step, config.STAKE_RUB)
+        mean = mean_adj
+    line = float((pick_meta or {}).get("line") or legs[len(legs) // 2]["line"])
+    p_adj = min(0.95, max(0.03, 1.0 - _norm_cdf(line, mean, sd)))
+    gap = (mean - line) / sd if sd > 0 else 0.0
+    grade = _grade(p_adj, p_base, tilt, gap)
+    if pick_meta:
+        pick_meta = dict(pick_meta, p=p_adj, legs=legs, stake=config.STAKE_RUB,
+                         grade=grade, signals=(tilt.note if tilt.ok else ""),
+                         tilt=round(tilt.k, 2) if tilt.ok else 1.0)
+    return legs, pick_meta, grade
+
+
+def _selection_line(pick_meta: dict) -> list[str]:
+    """Строка «🎚 Отбор» для блока расчёта."""
+    grade = (pick_meta or {}).get("grade")
+    if not grade:
+        return []
+    word = {"A": "🟢 A — берём", "B": "🟡 B — рабочий", "C": "🔴 C — пропуск"}.get(grade, grade)
+    sig = (pick_meta or {}).get("signals") or ""
+    text = f"🎚 Отбор: {word}"
+    if sig:
+        text += f" · {sig}"
+    return [text]
+
+
 def _period_forms(period: int, sport: str = "hockey", periods: int = 4) -> tuple[str, str, str]:
     """(на что, в чём, родительный): («3-ю четверть», «3-й четверти», «3-й четверти»)."""
     if sport == "basketball":
@@ -722,7 +809,8 @@ def _clock_is_time(clock: str) -> bool:
 
 
 def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
-                        periods: dict[int, tuple[int, int]]) -> str:
+                        periods: dict[int, tuple[int, int]],
+                        tilt: signals.Tilt = None) -> str:
     nom = _period_nom(period, "hockey")
     na, prep, gen = _period_forms(period, "hockey")
     gp = periods.get(period, (0, 0))
@@ -809,12 +897,19 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
     lines = _head("🚨", g.league_ru, f"гол в {gen}", "",
                   f"{g.home} {score} {g.away}",
                   [f"⏱ В периоде {goals_in_period[0]}:{goals_in_period[1]}", _lead_line(g)])
-    lines += _pick_block(pick, p_pick, short, alts)
     legs = _ladder(_seg_mean(f, "hockey"), _total_sd(f, "hockey"), 0.5, config.STAKE_RUB)
-    if pick_meta:
-        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+    legs, pick_meta, grade = _apply_selection(
+        f, "hockey", legs, pick_meta, tilt, float(sum(periods.get(period, (0, 0)))),
+        meta_factory=lambda line, p: _mk_meta(
+            g, "hockey", period, gen, "total_over", line,
+            f"тотал {gen} больше {line:.1f}", p))
+    if not pick and pick_meta:
+        pick = pick_meta.get("bet_text") or ""
+        short = f"ТБ {float(pick_meta.get('line') or 0):.1f}"
+    p_pick = float((pick_meta or {}).get("p") or p_pick)
+    lines += _pick_block(pick, p_pick, short, alts)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"))
-    lines += _calc_block([
+    lines += _calc_block(_selection_line(pick_meta) + [
         f"Ещё гол: {pct(p_any)} · ждём ещё ~{f.exp_remaining:.2f}",
         f"Тотал {gen} > {scored + 1.5:.1f}: {pct(p_total)}",
         f"⚡ Гол в ближ. 5 мин: {pct(f.p_goal_next_5)} · 10 мин: {pct(f.p_goal_next_10)}",
@@ -824,7 +919,7 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
 
 
 def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
-                     update: bool = False) -> str:
+                     update: bool = False, tilt: signals.Tilt = None) -> str:
     nom = _period_nom(period, "basketball", periods)
     na, prep, gen = _period_forms(period, "basketball", periods)
     subs = []
@@ -877,15 +972,23 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
     pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
 
-    lines += _pick_block(pick, p_pick, short, alts)
     legs = _ladder(_seg_mean(f, "basketball"), _total_sd(f, "basketball"), 1.0, config.STAKE_RUB)
-    if pick_meta:
-        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+    ps_now = (g.ref.get("period_scores") or {}).get(period) or (0, 0)
+    legs, pick_meta, grade = _apply_selection(
+        f, "basketball", legs, pick_meta, tilt, float(sum(ps_now)),
+        meta_factory=lambda line, p: _mk_meta(
+            g, "basketball", period, gen, "total_over", line,
+            f"тотал {gen} больше {line:.1f} (обе команды вместе)", p))
+    if not pick and pick_meta:
+        pick = pick_meta.get("bet_text") or ""
+        short = f"ТБ {float(pick_meta.get('line') or 0):.1f} (сумма двух)"
+    p_pick = float((pick_meta or {}).get("p") or p_pick)
+    lines += _pick_block(pick, p_pick, short, alts)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"))
     clock = g.clock or ""
     window_label = (f"Очки за остаток ({clock})" if f.remaining_min < 5.0 and clock
                     else "Очки в ближ. 5 мин")
-    lines += _calc_block([
+    lines += _calc_block(_selection_line(pick_meta) + [
         exp_line,
         f"Тотал > {f.line_low:.1f}: {pct(f.p_over_low)} · > {f.line_high:.1f}: {pct(f.p_over_high)}",
         f"Каждая наберёт {f.team_line:.0f}+: {pct(f.p_both_min)}",
@@ -898,7 +1001,8 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
     return "\n".join(lines), pick_meta
 
 
-def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float) -> str:
+def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float,
+                      tilt: signals.Tilt = None) -> str:
     h = "1-й" if half == 1 else "2-й"
     h_prep = "1-м" if half == 1 else "2-м"
     tail = g.clock or (f"{int(elapsed)}'" if elapsed else "")
@@ -921,12 +1025,20 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float) ->
     pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
 
-    lines += _pick_block(pick, p_pick, short, alts)
     legs = _ladder(_seg_mean(f, "soccer"), _total_sd(f, "soccer"), 0.5, config.STAKE_RUB)
-    if pick_meta:
-        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+    scored_half = float(getattr(f, "scored", 0) or 0)
+    legs, pick_meta, grade = _apply_selection(
+        f, "soccer", legs, pick_meta, tilt, scored_half,
+        meta_factory=lambda line, p: _mk_meta(
+            g, "soccer", half, hl, "total_over", line,
+            f"тотал {half}-го тайма больше {line:.1f}", p))
+    if not pick and pick_meta:
+        pick = pick_meta.get("bet_text") or ""
+        short = f"ТБ {float(pick_meta.get('line') or 0):.1f}"
+    p_pick = float((pick_meta or {}).get("p") or p_pick)
+    lines += _pick_block(pick, p_pick, short, alts)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"))
-    lines += _calc_block([
+    lines += _calc_block(_selection_line(pick_meta) + [
         f"Ждём голов в {h_prep} тайме: {f.exp_goals:.2f}",
         f"Гол в тайме: {pct(f.p_any_goal)}",
         f"Тотал тайма > 1.5: {pct(f.p_over_1_5)}",
@@ -1207,16 +1319,25 @@ async def handle_basketball(app: Application, g: Game) -> None:
             return
         f = _basketball_forecast(app, g, period, elapsed)
         if f:
-            text, meta = _basketball_text(g, f, period, periods)
-            await broadcast(app, text, meta)
+            tilt = await _tilt_for(app, g)
+            text, meta = _basketball_text(g, f, period, periods, tilt=tilt)
+            if (not meta or meta.get("grade") == "C") and MIN_GRADE in ("A", "B"):
+                log.info("отбор C — пропуск %s (%s)", g.id, (meta or {}).get("signals"))
+                _note(f"отбор C: пропуск баскетбола {g.id}")
+            else:
+                await broadcast(app, text, meta)
         return
 
     # 2) середина периода -> одно обновление
     if rem is not None and 0 < rem <= pm * 60 / 2 and state.mark(f"{g.id}:q{period}:mid"):
         f = _basketball_forecast(app, g, period, elapsed)
         if f:
-            text, meta = _basketball_text(g, f, period, periods, update=True)
-            await broadcast(app, text, meta)
+            tilt = await _tilt_for(app, g)
+            text, meta = _basketball_text(g, f, period, periods, update=True, tilt=tilt)
+            if (meta or {}).get("grade") == "C" and MIN_GRADE in ("A", "B"):
+                log.info("отбор C — пропуск %s", g.id)
+            else:
+                await broadcast(app, text, meta)
 
 
 def _tennis_text(m: sources_tennis.TennisMatch, f: TennisForecast,
