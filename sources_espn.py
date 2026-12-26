@@ -34,7 +34,11 @@ class Game:
         return f"{self.home_score}:{self.away_score}"
 
 
+FETCH_TIMEOUT = aiohttp.ClientTimeout(total=20, sock_connect=8)
+
+
 async def fetch_json(session: aiohttp.ClientSession, url: str, **kwargs) -> Any:
+    kwargs.setdefault("timeout", FETCH_TIMEOUT)
     async with session.get(url, headers={"User-Agent": config.USER_AGENT}, **kwargs) as resp:
         resp.raise_for_status()
         return await resp.json(content_type=None)
@@ -270,6 +274,22 @@ async def fetch_soccer_summary(session: aiohttp.ClientSession, league_key: str, 
     """Голы с минутами — для разбивки по таймам."""
     url = config.ESPN_SOCCER_SUMMARY.format(lg=league_key, id=event_id)
     data = await fetch_json(session, url)
+    # точный счёт по таймам: ESPN отдаёт его в header.competitions[].competitors[].linescores
+    halves: dict[int, tuple[int, int]] = {}
+    try:
+        comp = ((data.get("header") or {}).get("competitions") or [{}])[0]
+        home_ls = away_ls = None
+        for c in comp.get("competitors") or []:
+            vals = [int(str(x.get("displayValue") or 0) or 0) for x in (c.get("linescores") or [])]
+            if c.get("homeAway") == "home":
+                home_ls = vals
+            else:
+                away_ls = vals
+        if home_ls and away_ls:
+            for i in range(min(len(home_ls), len(away_ls), 2)):
+                halves[i + 1] = (home_ls[i], away_ls[i])
+    except Exception:
+        halves = {}
     goals = []
     for ke in data.get("keyEvents", []):
         if (ke.get("type") or {}).get("text") != "Goal":
@@ -287,7 +307,7 @@ async def fetch_soccer_summary(session: aiohttp.ClientSession, league_key: str, 
         team = ((ke.get("team") or {}).get("displayName")
                 or ((ke.get("athletesInvolved") or [{}])[0].get("displayName")))
         goals.append({"minute": minute, "clock": clock, "team": team, "text": ke.get("text", "")})
-    return {"goals": goals}
+    return {"goals": goals, "halves": halves}
 
 
 # ---------------------------------------------------------------------------

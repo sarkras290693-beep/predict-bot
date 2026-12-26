@@ -244,6 +244,13 @@ async def _soccer_period_points(app: Application, g: Game, half: int) -> Optiona
     except Exception as e:
         log.warning("soccer summary %s: %s", g.id, e)
         return None
+    halves = summ.get("halves") or {}
+    exact = halves.get(half) or halves.get(str(half))
+    if exact is not None:
+        try:
+            return int(exact[0]), int(exact[1])
+        except (TypeError, IndexError):
+            pass
     h = a = 0
     for gl in summ.get("goals") or []:
         m = gl.get("minute")
@@ -1168,7 +1175,7 @@ async def handle_soccer(app: Application, g: Game) -> None:
     entry_key = f"{g.id}:h{half}"
     elapsed = _soccer_elapsed(g, half)
 
-    if state.mark(entry_key) and elapsed < 42:
+    if elapsed < 42 and state.mark(entry_key):
         f, elapsed = await _soccer_half_forecast(app, g, half)
         if f:
             text, meta = _soccer_half_text(g, f, half, elapsed)
@@ -1599,8 +1606,22 @@ async def cmd_cards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Открытых карточек: {n}" + (f"\n{keys}" if keys else ""))
 
 
+async def _guarded_scan(context) -> None:
+    """Скан под сторожем: зависший сетевой запрос не должен навсегда останавливать бота."""
+    app: Application = context.application
+    try:
+        await asyncio.wait_for(scan(app), timeout=300)
+    except asyncio.TimeoutError:
+        log.warning("скан завис дольше 5 минут — прерываю и продолжаю")
+        _note("скан: таймаут 5 мин, перезапуск цикла")
+    except Exception:
+        log.exception("скан упал")
+        _note("скан: ошибка, см. логи")
+
+
 async def _post_init(app: Application) -> None:
-    app.bot_data["http"] = aiohttp.ClientSession()
+    app.bot_data["http"] = aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=25, sock_connect=8))
     _note("post_init: старт")
     app.bot_data["state"] = BotState()
     app.bot_data["khl"] = KhlClient(app.bot_data["http"])
@@ -1609,7 +1630,7 @@ async def _post_init(app: Application) -> None:
         if config.MAX_TOKEN else None
     )
     app.job_queue.run_repeating(
-        lambda ctx: scan(ctx.application),
+        _guarded_scan,
         interval=config.SCAN_INTERVAL,
         first=15,
         name="scan",
