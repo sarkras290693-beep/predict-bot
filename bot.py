@@ -194,6 +194,15 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
         state.add_card(_card_key(meta), meta, text, refs)
 
 
+def _cut(text: str, limit: int = 3900) -> str:
+    """Обрезка по границе строки — чтобы не разорвать *жирный* и не ловить ошибку разметки."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    i = cut.rfind("\n")
+    return cut[:i] if i > 0 else cut
+
+
 def _card_key(meta: dict) -> str:
     return (f"{meta.get('game_id')}:p{meta.get('period')}:"
             f"{meta.get('market')}:{meta.get('line')}")
@@ -228,7 +237,7 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
             try:
                 await app.bot.edit_message_text(
                     chat_id=chat_id, message_id=int(message_id),
-                    text=new_text[:4000], parse_mode="Markdown")
+                    text=_cut(new_text), parse_mode="Markdown")
             except TelegramError as e:
                 log.warning("edit %s/%s: %s", chat_id, message_id, e)
         state.register_result(meta, won)
@@ -1072,7 +1081,7 @@ async def cmd_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines.append("\n*Завершённые:*")
         lines += [_game_line(g) for g in post]
     text = "\n".join(lines)
-    await update.message.reply_text(text[:4000], parse_mode="Markdown")
+    await update.message.reply_text(_cut(text), parse_mode="Markdown")
 
 
 async def cmd_predict(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1227,7 +1236,7 @@ async def post_fixtures(app: Application) -> None:
     text = fixtures.fixtures_text(games)
     if config.CHANNEL:
         try:
-            await app.bot.send_message(config.CHANNEL, text[:4000], parse_mode="Markdown")
+            await app.bot.send_message(config.CHANNEL, _cut(text), parse_mode="Markdown")
             log.info("расписание отправлено в канал: %d матчей", len(games))
         except TelegramError as e:
             log.warning("расписание в канал: %s", e)
@@ -1241,7 +1250,7 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         await update.message.reply_text(f"Не смог получить расписание: {e}")
         return
-    await update.message.reply_text(fixtures.fixtures_text(games)[:4000], parse_mode="Markdown")
+    await update.message.reply_text(_cut(fixtures.fixtures_text(games)), parse_mode="Markdown")
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
