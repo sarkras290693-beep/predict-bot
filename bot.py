@@ -1378,7 +1378,11 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
     lines += _pick_block(pick, p_pick, short, alts)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
                            under=((pick_meta or {}).get("market") == "total_under"))
+    hmean = _seg_mean(f, "hockey")
+    hsd = _total_sd(f, "hockey")
     lines += _calc_block(_selection_line(pick_meta) + _market_line(mb) + [
+        f"Тотал периода > 1.5: {pct(_prob_over(1.5, hmean, hsd, True))} · "
+        f"< 1.5: {pct(_prob_under(1.5, hmean, hsd, True))}",
         f"Ещё гол: {pct(p_any)} · ждём ещё ~{f.exp_remaining:.2f}",
         f"Тотал {gen} > {scored + 1.5:.1f}: {pct(p_total)}",
         f"⚡ Гол в ближ. 5 мин: {pct(f.p_goal_next_5)} · 10 мин: {pct(f.p_goal_next_10)}",
@@ -1465,8 +1469,10 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
                     else "Очки в ближ. 5 мин")
     lines += _calc_block(_selection_line(pick_meta) + _market_line(mb) + [
         exp_line,
-        f"Тотал > {f.line_low:.1f}: {pct(_prob_over(f.line_low, _seg_mean(f, 'hockey'), _total_sd(f, 'hockey'), True))} · "
-        f"> {f.line_high:.1f}: {pct(_prob_over(f.line_high, _seg_mean(f, 'hockey'), _total_sd(f, 'hockey'), True))}",
+        f"Тотал > {f.line_low:.1f}: "
+        f"{pct(_prob_over(f.line_low, _seg_mean(f, 'basketball'), _total_sd(f, 'basketball')))} · "
+        f"> {f.line_high:.1f}: "
+        f"{pct(_prob_over(f.line_high, _seg_mean(f, 'basketball'), _total_sd(f, 'basketball')))}",
         f"Каждая наберёт {f.team_line:.0f}+: {pct(f.p_both_min)}",
         f"🏠 {g.home}: ждём {f.home_exp:.0f} · ИТБ {f.home_line:.1f} — {pct(f.p_home_over)}",
         f"✈️ {g.away}: ждём {f.away_exp:.0f} · ИТБ {f.away_line:.1f} — {pct(f.p_away_over)}",
