@@ -244,11 +244,19 @@ SPORT_RU = {"basketball": "🏀 баскетбол", "hockey": "🏒 хокке�
              "tennis": "🎾 теннис"}
 
 
-def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ") -> str:
-    """Пост-сводка для канала: цифры за сутки и за всё время."""
+def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ", epoch: float = 0.0) -> str:
+    """Пост-сводка для канала: цифры за сутки и за всё время.
+
+    epoch — момент пост-отсечки: всё, что закрыто раньше, в отчёт не попадает,
+    чтобы старые прогнозы не смешивались с новыми.
+    """
     days = days or {}
     if "days" in days and isinstance(days.get("days"), dict):
+        epoch = float(days.get("epoch") or epoch or 0.0)
         days = days["days"]          # передали весь state.stats — берём внутренний словарь
+    if epoch:
+        epoch_day = day_key(epoch)
+        days = {k: v for k, v in days.items() if k >= epoch_day}
     today = day_key()
     day = days.get(today) or empty_day()
     total = merge_days(days)
@@ -267,8 +275,12 @@ def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ") -> str
         ]
 
     dd, mm = today[8:10], today[5:7]
-    lines = [f"📊 *{title}*", SEP2,
-             f"🗓 {dd}.{mm} · закрыто прогнозов: *{day['cards']}*", ""]
+    lines = [f"📊 *{title}*", SEP2]
+    if epoch:
+        tz = ZoneInfo(os.environ.get("SUMMARY_TZ", "Europe/Moscow"))
+        stamp = datetime.fromtimestamp(epoch, tz).strftime("%d.%m %H:%M")
+        lines.append(f"🎬 Отсчёт с {stamp} МСК — ставки до отсечки не считаем")
+    lines += [f"🗓 {dd}.{mm} · закрыто прогнозов: *{day['cards']}*", ""]
     lines += block(day)
 
     by = day.get("by_sport") or {}

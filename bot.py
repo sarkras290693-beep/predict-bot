@@ -144,7 +144,10 @@ class BotState:
         if self.cards.pop(key, None) is not None:
             _save_json(config.DATA_DIR / "cards.json", self.cards)
 
-    def register_result(self, meta: dict, won: bool) -> None:
+    def register_result(self, meta: dict, won: bool, ts: Optional[float] = None) -> None:
+        epoch = float(self.stats.get("epoch") or 0.0)
+        if epoch and ts and float(ts) < epoch:
+            return          # карточка открыта до отсечки — в новую статистику не идёт
         days = self.stats.setdefault("days", {})
         day_key = settler.day_key()
         day = days.get(day_key) or settler.empty_day()
@@ -188,7 +191,7 @@ def _too_soon(state: "BotState", game_id: str, gap: float = 120.0) -> bool:
     return time.time() - float(state.last_post.get(str(game_id), 0.0)) < gap
 
 
-async def broadcast(app: Application, text: str, meta: Optional[dict] = None) -> None:
+async def broadcast(app: Application, text: str, meta: Optional[dict] = None) -> list:
     """Отправить прогноз: в канал (если настроен) и личным подписчикам.
 
     meta — описание ставки; если передано, карточка запоминается,
@@ -229,7 +232,7 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
     if config.CHANNEL_ONLY:
         if meta and refs:
             state.add_card(_card_key(meta), meta, text, refs)
-        return
+        return refs
     for chat_id in list(state.subscribers):
         try:
             msg = await app.bot.send_message(chat_id, text, parse_mode="Markdown")
@@ -245,6 +248,7 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
         state.add_card(_card_key(meta), meta, text, refs)
         if meta.get("game_id"):
             state.last_post[str(meta["game_id"])] = time.time()
+    return refs
 
 
 def _note(msg: str) -> None:
@@ -259,6 +263,73 @@ def _note(msg: str) -> None:
             f.write(time.strftime("%m-%d %H:%M:%S") + " " + msg + "\n")
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Отсечка статистики: с этого поста всё считается заново
+# ---------------------------------------------------------------------------
+
+def _epoch(state: "BotState") -> float:
+    try:
+        return float((state.stats or {}).get("epoch") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _msk_stamp(ts: float) -> str:
+    """Время по Москве — на раннере системное время UTC."""
+    import datetime
+    import os
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(os.environ.get("SUMMARY_TZ", "Europe/Moscow"))
+    return datetime.datetime.fromtimestamp(ts, tz).strftime("%d.%m %H:%M")
+
+
+def _epoch_text(moment: float) -> str:
+    stamp = _msk_stamp(moment)
+    return "\n".join([
+        "🎬 *ОТСЕЧКА — НОВЫЙ ОТСЧЁТ*",
+        SEP,
+        "С этого поста статистика ведётся заново.",
+        "",
+        "🧮 *Обнуляем*",
+        "├ карточки, проходимость, ROI, средний кф",
+        "├ разрез по видам спорта",
+        "└ разрез по отбору A/B/C",
+        "",
+        "🚀 *Что в новом отсчёте*",
+        "├ отбор по сигналам: удары в створ, угловые, давление, броски, темп",
+        "├ оценка 🟢 A / 🟡 B — слабые карточки не публикуются",
+        "├ сверка с линией конторы и перевес против неё",
+        "└ отдельные рынки: тотал угловых и ставки на «меньше»",
+        "",
+        f"🗓 Отсчёт: *{stamp} МСК*",
+        "📌 Ставки до этого поста в новую статистику не попадают.",
+        "",
+        "_Итоги по-прежнему дописываются в тот же пост._",
+    ])
+
+
+async def ensure_epoch(app: Application) -> None:
+    """Один раз после обновления: поставить пост-отсечку и обнулить отсчёт."""
+    state: BotState = app.bot_data["state"]
+    if _epoch(state):
+        return
+    moment = time.time()
+    text = _epoch_text(moment)
+    refs = await broadcast(app, text)
+    state.stats["epoch"] = moment
+    state.stats["epoch_label"] = _msk_stamp(moment) + " МСК"
+    _save_json(config.DATA_DIR / "stats.json", state.stats)
+    log.info("отсечка статистики: %s (постов: %d)", state.stats["epoch_label"], len(refs))
+    _note(f"отсечка статистики: {state.stats['epoch_label']}")
+    for chat_id, message_id in refs:
+        try:
+            await app.bot.pin_chat_message(chat_id=chat_id, message_id=message_id,
+                                           disable_notification=True)
+            break
+        except TelegramError as e:
+            log.debug("закрепить отсечку не вышло: %s", e)
 
 
 def _cut(text: str, limit: int = 3900) -> str:
@@ -319,9 +390,10 @@ async def _soccer_period_points(app: Application, g: Game, half: int) -> Optiona
     return h, a
 
 
-def _register_card_result(state: BotState, meta: dict, won: bool, total: int) -> None:
+def _register_card_result(state: BotState, meta: dict, won: bool, total: int,
+                          ts: Optional[float] = None) -> None:
     """Записать в статистику основную ставку и каждую линию «лестницы»."""
-    state.register_result(meta, won)
+    state.register_result(meta, won, ts)
     for leg in (meta.get("legs") or []):
         leg_line = float(leg.get("line") or 0)
         leg_meta = dict(meta, market="total_over", line=leg_line,
@@ -329,7 +401,7 @@ def _register_card_result(state: BotState, meta: dict, won: bool, total: int) ->
                         bet_text=f"тотал {meta.get('period_label') or 'отрезка'} "
                                  f"больше {leg_line:.1f} ({leg.get('name', '')})")
         try:
-            state.register_result(leg_meta, total > leg_line)
+            state.register_result(leg_meta, total > leg_line, ts)
         except Exception:
             log.exception("статистика линии %s", leg.get("name"))
 
@@ -409,7 +481,7 @@ async def _settle_soccer_by_summary(app: Application, state: "BotState", key: st
     tail = settler.result_line(meta, h, a, won)
     if not await _append_itog(app, card, tail, key):
         return True          # попробуем в следующий раз
-    _register_card_result(state, meta, won, h + a)
+    _register_card_result(state, meta, won, h + a, card.get("ts"))
     state.drop_card(key)
     log.info("итог по протоколу: %s — %d:%d", key, h, a)
     return True
@@ -545,7 +617,7 @@ async def _settle_corners(app: Application) -> None:
                 f"💵 {'+' if won else '−'}{_money(abs(money))} при ставке {_money(config.STAKE_RUB)}")
         if not await _append_itog(app, card, tail, key):
             continue
-        _register_card_result(state, meta, won, total)
+        _register_card_result(state, meta, won, total, card.get("ts"))
         state.drop_card(key)
         log.info("итог угловых: %s — %d:%d", key, ch, ca)
 
@@ -603,7 +675,7 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
         tail = settler.result_line(meta, h, a, won)
         if not await _append_itog(app, card, tail, key):
             continue          # не смогли обновить посты — попробуем на следующем скане
-        _register_card_result(state, meta, won, h + a)
+        _register_card_result(state, meta, won, h + a, card.get("ts"))
         state.drop_card(key)
         log.info("итог: %s — %s (%d:%d)", key, "зашло" if won else "не зашло", h, a)
 
@@ -1763,7 +1835,7 @@ async def settle_tennis_cards(app: Application, matches: list) -> None:
         tail = settler.result_line(meta, p1_total, p2_total, won)
         if not await _append_itog(app, card, tail, key):
             continue
-        _register_card_result(state, meta, won, total)
+        _register_card_result(state, meta, won, total, card.get("ts"))
         state.drop_card(key)
         log.info("итог теннис: %s — %s (%d геймов)", key, "зашло" if won else "не зашло", total)
 
@@ -2150,7 +2222,7 @@ async def cmd_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def post_summary(app: Application, manual: bool = False) -> None:
     """Сводка дня в канал: сколько прогнозов закрыто, проходимость, ROI."""
     state: BotState = app.bot_data["state"]
-    text = settler.summary_text(state.stats.get("days") or {})
+    text = settler.summary_text(state.stats, epoch=_epoch(state))
     if config.CHANNEL:
         try:
             await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
@@ -2227,7 +2299,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Показать статистику по закрытым прогнозам прямо в чате."""
     state: BotState = context.application.bot_data["state"]
     await update.message.reply_text(
-        settler.summary_text(state.stats.get("days") or {}, title="СТАТИСТИКА"),
+        settler.summary_text(state.stats, title="СТАТИСТИКА", epoch=_epoch(state)),
         parse_mode="Markdown")
 
 
@@ -2243,6 +2315,10 @@ async def cmd_cards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def _guarded_scan(context) -> None:
     """Скан под сторожем: зависший сетевой запрос не должен навсегда останавливать бота."""
     app: Application = context.application
+    try:
+        await ensure_epoch(app)
+    except Exception:
+        log.exception("отсечка")
     try:
         await asyncio.wait_for(scan(app), timeout=300)
     except asyncio.TimeoutError:
