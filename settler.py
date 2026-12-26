@@ -32,6 +32,8 @@ def unit_word(sport: str, n: int) -> str:
     """«1 очко / 3 очка / 5 очков», «1 гол / 2 гола / 5 голов»."""
     if sport == "basketball":
         return _plural(n, "очко", "очка", "очков")
+    if sport == "tennis":
+        return _plural(n, "гейм", "гейма", "геймов")
     return _plural(n, "гол", "гола", "голов")
 
 
@@ -131,9 +133,11 @@ def result_line(meta: dict, h: int, a: int, won: bool) -> str:
             money = f"💵 кф {odds:.2f} → *+{odds - 1:.2f} ед.*" if odds else "💵 ставка зашла"
         else:
             money = f"💵 кф {odds:.2f} → *−1.00 ед.*" if odds else "💵 ставка не зашла"
-        return "\n".join([SEP2, f"🏁 *ИТОГ · {plabel}*: {detail}", mark, money])
+        title = "ИТОГ МАТЧА" if plabel in ("матча", "матч") else f"ИТОГ · {plabel}"
+        return "\n".join([SEP2, f"🏁 *{title}*: {detail}", mark, money])
 
-    lines = [SEP2, f"🏁 *ИТОГ · {plabel}*: {detail}", mark, "💵 *По линиям:*"]
+    title = "ИТОГ МАТЧА" if plabel in ("матча", "матч") else f"ИТОГ · {plabel}"
+    lines = [SEP2, f"🏁 *{title}*: {detail}", mark, "💵 *По линиям:*"]
     money_sum = 0.0
     for i, leg in enumerate(legs):
         lp = float(leg.get("p") or 0)

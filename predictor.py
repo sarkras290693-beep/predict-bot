@@ -62,6 +62,59 @@ class QuarterForecast:
     note: str = ""
 
 
+@dataclass
+class TennisForecast:
+    """Прогноз тотала геймов в теннисном матче."""
+    games_so_far: int
+    exp_remaining: float
+    exp_total: float
+    sd_total: float
+    sets_left: float
+    best_of: int
+    line_low: float = 0.0
+    p_over_low: float = 0.0
+    note: str = ""
+
+
+def _exp_additional_sets(a: int, b: int, need: int, p: float = 0.5, depth: int = 0) -> float:
+    """Сколько сетов ещё в среднем играть при счёте по сетам a:b (до need побед)."""
+    if a >= need or b >= need or depth > 8:
+        return 0.0
+    return 1.0 + p * _exp_additional_sets(a + 1, b, need, p, depth + 1) \
+               + (1.0 - p) * _exp_additional_sets(a, b + 1, need, p, depth + 1)
+
+
+AVG_SET_GAMES = 9.8      # средний тотал геймов в сете (ATP/WTA)
+
+
+def forecast_tennis_total(games_so_far: int, current_set_games: int,
+                          sets_a: int, sets_b: int, best_of: int = 3,
+                          match_over: bool = False) -> TennisForecast:
+    """Тотал геймов матча: уже сыгранные + ожидаемые в текущем сете и в оставшихся сетах."""
+    need = 2 if best_of <= 3 else 3
+    if match_over:
+        return TennisForecast(games_so_far, 0.0, float(games_so_far), 0.0, 0.0, best_of,
+                              note="матч завершён")
+    sets_left = _exp_additional_sets(sets_a, sets_b, need)
+    if sets_left < 1:
+        sets_left = 1.0                      # текущий сет точно доигрывается
+    # геймов осталось в текущем сете
+    g = current_set_games
+    if g >= 12:
+        rem_set = 0.6
+    elif g >= 10:
+        rem_set = 1.6
+    else:
+        rem_set = max(0.8, AVG_SET_GAMES - g)
+    exp_remaining = rem_set + max(0.0, sets_left - 1.0) * AVG_SET_GAMES
+    exp_total = games_so_far + exp_remaining
+    sd_total = max(2.5, 3.2 * math.sqrt(max(1.0, sets_left)))
+    line_low = float(round(exp_total - 0.65 * sd_total)) - 0.5
+    p_over_low = 1.0 - _norm_cdf(line_low, exp_total, sd_total)
+    return TennisForecast(games_so_far, exp_remaining, exp_total, sd_total, sets_left,
+                          best_of, line_low, p_over_low)
+
+
 def _poisson_pmf(k: int, lam: float) -> float:
     if lam <= 0:
         return 1.0 if k == 0 else 0.0

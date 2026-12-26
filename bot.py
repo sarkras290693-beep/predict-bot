@@ -24,12 +24,15 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 import config
 import fixtures
 import settler
+import sources_tennis
 from predictor import (
     QuarterForecast,
     SegmentForecast,
     forecast_basketball_period,
     forecast_hockey_period,
     forecast_soccer_half,
+    forecast_tennis_total,
+    TennisForecast,
     pct,
     _norm_cdf,
 )
@@ -261,6 +264,21 @@ async def _soccer_period_points(app: Application, g: Game, half: int) -> Optiona
     return h, a
 
 
+def _register_card_result(state: BotState, meta: dict, won: bool, total: int) -> None:
+    """Записать в статистику основную ставку и каждую линию «лестницы»."""
+    state.register_result(meta, won)
+    for leg in (meta.get("legs") or []):
+        leg_line = float(leg.get("line") or 0)
+        leg_meta = dict(meta, market="total_over", line=leg_line,
+                        p=float(leg.get("p") or 0),
+                        bet_text=f"тотал {meta.get('period_label') or 'отрезка'} "
+                                 f"больше {leg_line:.1f} ({leg.get('name', '')})")
+        try:
+            state.register_result(leg_meta, total > leg_line)
+        except Exception:
+            log.exception("статистика линии %s", leg.get("name"))
+
+
 async def settle_open_cards(app: Application, games: list[Game]) -> None:
     """Закрыть карточки, чьи отрезки уже закончились: дописать итог в пост."""
     state: BotState = app.bot_data["state"]
@@ -295,18 +313,7 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
                     text=_cut(new_text), parse_mode="Markdown")
             except TelegramError as e:
                 log.warning("edit %s/%s: %s", chat_id, message_id, e)
-        state.register_result(meta, won)
-        # каждая линия «лестницы» — отдельный результат в статистике
-        for leg in (meta.get("legs") or []):
-            leg_line = float(leg.get("line") or 0)
-            leg_meta = dict(meta, market="total_over", line=leg_line,
-                            p=float(leg.get("p") or 0),
-                            bet_text=f"тотал {meta.get('period_label') or 'отрезка'} "
-                                     f"больше {leg_line:.1f} ({leg.get('name', '')})")
-            try:
-                state.register_result(leg_meta, (h + a) > leg_line)
-            except Exception:
-                log.exception("статистика линии %s", leg.get("name"))
+        _register_card_result(state, meta, won, h + a)
         state.drop_card(key)
         log.info("итог: %s — %s (%d:%d)", key, "зашло" if won else "не зашло", h, a)
 
@@ -415,6 +422,8 @@ def _lead_line(g: Game) -> str:
 def _count_note(label: str) -> str:
     """Что именно считаем по этой ставке — простыми словами."""
     t = (label or "").lower()
+    if "геймов" in t:
+        return "сумма геймов обоих игроков за весь матч"
     if "счёт четверти, не матча" in t or "счёт периода, не матча" in t:
         return "очки только этого отрезка, не всего матча"
     if "обе команды вместе" in t:
@@ -497,7 +506,7 @@ def _ladder(mean: float, sd: float, step: float, stake: int) -> list[dict]:
     seen: set[float] = set()
     for key, name, off in TIERS:
         target = mean * (1.0 - off)
-        line = round(target / step) * step - 0.5
+        line = math.ceil(target / step) * step - 0.5
         while line in seen:
             line += step
         seen.add(line)
@@ -1041,6 +1050,91 @@ async def handle_basketball(app: Application, g: Game) -> None:
             await broadcast(app, text, meta)
 
 
+def _tennis_text(m: sources_tennis.TennisMatch, f: TennisForecast,
+                 update: bool = False) -> tuple[str, dict]:
+    """Карточка на тотал геймов в теннисном матче."""
+    done = m.sets[:-1] if (m.state == "in" and m.sets) else m.sets
+    a = sum(1 for g1, g2 in done if g1 > g2)
+    b = sum(1 for g1, g2 in done if g2 > g1)
+    sets_line = " ▸ ".join(f"{g1}:{g2}" for g1, g2 in m.sets) or "0:0"
+    subs = [f"📈 По сетам: {sets_line}", f"🎾 Геймов уже: {f.games_so_far}"]
+    if m.detail:
+        subs.append(f"⏱ {m.detail}")
+    lines = _head("🎾", f"{m.tour} · {m.tournament}", f"{m.set_no}-й сет", "",
+                  f"{m.p1} — {m.p2}", subs)
+
+    legs = _ladder(f.exp_total, f.sd_total, 1.0, config.STAKE_RUB)
+    main = legs[1] if len(legs) > 1 else legs[0]
+    label = f"тотал геймов в матче больше {main['line']:.1f} (оба игрока вместе)"
+    meta = {"sport": "tennis", "game_id": m.id, "period": 0, "period_label": "матча",
+            "market": "total_over", "line": float(main["line"]), "bet_text": label,
+            "p": float(main["p"]), "legs": legs, "stake": config.STAKE_RUB}
+
+    lines += _pick_block(label, main["p"], f"ТБ {main['line']:.1f} геймов", [])
+    lines += _ladder_block(legs, main["line"])
+    lines += _calc_block([
+        f"Сетов уже: {a}:{b} · идёт {m.set_no}-й со счётом {m.current_games[0]}:{m.current_games[1]}",
+        f"Ждём геймов за остаток: ~{f.exp_remaining:.1f}",
+        f"Ждём всего: ~{f.exp_total:.1f} против линии {main['line']:.1f}",
+        f"Сетов до конца матча (в среднем): {f.sets_left:.1f} · матч до {m.best_of} сетов",
+        "⚡ Модель: средние геймы сета 9.8 и текущий счёт по сетам",
+    ])
+    lines += ["", DISCLAIMER]
+    return "\n".join(lines), meta
+
+
+async def handle_tennis(app: Application, m: sources_tennis.TennisMatch) -> None:
+    """Теннис: карточка на каждый сет и одно обновление в его середине."""
+    if m.state != "in":
+        return
+    state: BotState = app.bot_data["state"]
+    done = m.sets[:-1] if m.sets else []
+    a = sum(1 for g1, g2 in done if g1 > g2)
+    b = sum(1 for g1, g2 in done if g2 > g1)
+    cur = sum(m.current_games)
+
+    if state.mark(f"t:{m.id}:s{m.set_no}"):
+        f = forecast_tennis_total(m.games_total, cur, a, b, m.best_of)
+        text, meta = _tennis_text(m, f)
+        if meta:
+            await broadcast(app, text, meta)
+        return
+    if cur >= 6 and state.mark(f"t:{m.id}:s{m.set_no}:mid"):
+        f = forecast_tennis_total(m.games_total, cur, a, b, m.best_of)
+        text, meta = _tennis_text(m, f, update=True)
+        if meta:
+            await broadcast(app, text, meta)
+
+
+async def settle_tennis_cards(app: Application, matches: list) -> None:
+    """Закрыть теннисные карточки, когда матч закончился."""
+    state: BotState = app.bot_data["state"]
+    by_id = {m.id: m for m in matches}
+    for key in list(state.cards):
+        card = state.cards[key]
+        meta = card.get("meta") or {}
+        if meta.get("sport") != "tennis":
+            continue
+        m = by_id.get(str(meta.get("game_id")))
+        if m is None or m.state != "post" or not m.sets:
+            continue
+        p1_total = sum(g[0] for g in m.sets)
+        p2_total = sum(g[1] for g in m.sets)
+        total = p1_total + p2_total
+        won = total > float(meta.get("line") or 0)
+        tail = settler.result_line(meta, p1_total, p2_total, won)
+        new_text = (card.get("text") or "") + "\n\n" + tail
+        for chat_id, message_id in card.get("refs") or []:
+            try:
+                await app.bot.edit_message_text(chat_id=chat_id, message_id=int(message_id),
+                                                text=_cut(new_text), parse_mode="Markdown")
+            except TelegramError as e:
+                log.warning("tennis edit %s/%s: %s", chat_id, message_id, e)
+        _register_card_result(state, meta, won, total)
+        state.drop_card(key)
+        log.info("итог теннис: %s — %s (%d геймов)", key, "зашло" if won else "не зашло", total)
+
+
 async def handle_soccer(app: Application, g: Game) -> None:
     if g.state != "live":
         return
@@ -1156,14 +1250,34 @@ async def scan(app: Application) -> None:
         except Exception as e:
             log.warning("khl calendar: %s", e)
 
+        tennis: list = []
+        if config.TENNIS_ENABLED:
+            try:
+                tennis = await sources_tennis.fetch_tennis_matches(session)
+            except Exception as e:
+                log.warning("tennis: %s", e)
+
         state.last_games = games
-        log.info("скан: %d матчей, живых %d", len(games), sum(1 for g in games if g.state == "live"))
+        log.info("скан: %d матчей, живых %d, теннис: %d (в игре %d)",
+                 len(games), sum(1 for g in games if g.state == "live"),
+                 len(tennis), sum(1 for m in tennis if m.state == "in"))
 
         # закрываем карточки, чьи отрезки закончились: дописываем итог в пост
         try:
             await settle_open_cards(app, games)
         except Exception:
             log.exception("settle")
+        if tennis:
+            try:
+                await settle_tennis_cards(app, tennis)
+            except Exception:
+                log.exception("settle tennis")
+
+        for m in tennis:
+            try:
+                await handle_tennis(app, m)
+            except Exception:
+                log.exception("tennis %s", getattr(m, "id", "?"))
 
         for g in games:
             try:
