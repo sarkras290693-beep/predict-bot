@@ -1604,6 +1604,11 @@ def _period_remaining_secs(g: Game) -> Optional[int]:
             return int(mm) * 60 + int(ss)
         except ValueError:
             return None
+    try:                     # ESPN иногда отдаёт «0.0» — период закончился
+        if clock and float(clock) == 0.0:
+            return 0
+    except ValueError:
+        pass
     return None
 
 
