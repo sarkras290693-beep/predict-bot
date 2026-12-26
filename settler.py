@@ -225,7 +225,8 @@ def winrate(day: dict) -> float:
 
 SEP2 = "━━━━━━━━━━━━━━━"
 
-SPORT_RU = {"basketball": "🏀 баскетбол", "hockey": "🏒 хоккей", "soccer": "⚽ футбол"}
+SPORT_RU = {"basketball": "🏀 баскетбол", "hockey": "🏒 хоккей", "soccer": "⚽ футбол",
+             "tennis": "🎾 теннис"}
 
 
 def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ") -> str:
