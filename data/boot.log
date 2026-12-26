@@ -8,3 +8,6 @@
 12-26 10:06:13 post_init: старт
 12-26 10:06:13 post_init: планировщик ok
 12-26 10:06:13 catch-up: now=13:06 sum=10:00 last=2026-12-26 ch=True
+12-26 10:29:20 post_init: старт
+12-26 10:29:20 post_init: планировщик ok
+12-26 10:29:20 catch-up: now=13:29 sum=10:00 last=2026-12-26 ch=True
