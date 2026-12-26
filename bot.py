@@ -194,6 +194,20 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
         state.add_card(_card_key(meta), meta, text, refs)
 
 
+def _note(msg: str) -> None:
+    """Короткая диагностика в data/boot.log (уезжает в репозиторий вместе с состоянием)."""
+    try:
+        p = config.DATA_DIR / "boot.log"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and p.stat().st_size > 6000:
+            lines = p.read_text(encoding="utf-8").splitlines()[-40:]
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with p.open("a", encoding="utf-8") as f:
+            f.write(time.strftime("%m-%d %H:%M:%S") + " " + msg + "\n")
+    except Exception:
+        pass
+
+
 def _cut(text: str, limit: int = 3900) -> str:
     """Обрезка по границе строки — чтобы не разорвать *жирный* и не ловить ошибку разметки."""
     if len(text) <= limit:
@@ -1221,8 +1235,10 @@ async def post_summary(app: Application, manual: bool = False) -> None:
             state.stats["last_summary"] = settler.day_key()
             _save_json(config.DATA_DIR / "stats.json", state.stats)
             log.info("сводка отправлена в канал")
+            _note("сводка: отправлена")
         except TelegramError as e:
             log.warning("сводка в канал: %s", e)
+            _note(f"сводка: ОШИБКА {e}")
     if manual:
         return
 
@@ -1235,6 +1251,7 @@ async def post_fixtures(app: Application) -> None:
         games = await fixtures.fetch_today(session)
     except Exception as e:
         log.warning("расписание: %s", e)
+        _note(f"расписание: ОШИБКА {e}")
         return
     text = fixtures.fixtures_text(games)
     if config.CHANNEL:
@@ -1243,8 +1260,10 @@ async def post_fixtures(app: Application) -> None:
             state.stats["last_fixtures"] = settler.day_key()
             _save_json(config.DATA_DIR / "stats.json", state.stats)
             log.info("расписание отправлено в канал: %d матчей", len(games))
+            _note(f"расписание: отправлено ({len(games)} матчей)")
         except TelegramError as e:
             log.warning("расписание в канал: %s", e)
+            _note(f"расписание: ОШИБКА ОТПРАВКИ {e}")
 
 
 async def _catchup_daily(app: Application) -> None:
@@ -1262,6 +1281,7 @@ async def _catchup_daily(app: Application) -> None:
                              second=0, microsecond=0)
     except ValueError:
         return
+    _note(f"catch-up: now={now:%H:%M} sum={sum_at:%H:%M} last={state.stats.get('last_summary')} ch={bool(config.CHANNEL)}")
     if now >= sum_at and state.stats.get("last_summary") != today:
         log.info("доотправляю сводку за %s", today)
         await post_summary(app)
@@ -1300,6 +1320,7 @@ async def cmd_cards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def _post_init(app: Application) -> None:
     app.bot_data["http"] = aiohttp.ClientSession()
+    _note("post_init: старт")
     app.bot_data["state"] = BotState()
     app.bot_data["khl"] = KhlClient(app.bot_data["http"])
     app.bot_data["max"] = (
@@ -1326,9 +1347,11 @@ async def _post_init(app: Application) -> None:
             name="fixtures",
         )
         log.info("сводка дня: %02d:%02d %s", config.SUMMARY_HOUR, config.SUMMARY_MINUTE, config.SUMMARY_TZ)
+        _note("post_init: планировщик ok")
         app.create_task(_catchup_daily(app))
     except Exception as e:
         log.warning("не удалось поставить сводку дня: %s", e)
+        _note(f"post_init: ОШИБКА планировщика {e}")
     await app.bot.set_my_commands([
         BotCommand("games", "текущие матчи"),
         BotCommand("predict", "прогнозы по живым матчам"),
