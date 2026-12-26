@@ -558,8 +558,9 @@ async def _maybe_corners(app: Application, g: Game) -> None:
     state: BotState = app.bot_data["state"]
     if g.sport != "soccer" or g.source != "espn":
         return
-    if _too_soon(state, f"{g.id}:corners", gap=3 * 3600):
-        return                       # по этому матчу угловые уже давали
+    corners_key = f"{g.id}:corners"
+    if corners_key in state.sent:
+        return                       # по этому матчу угловые уже давали (метка переживает перезапуск)
     ctx = await _match_ctx(app, g)
     minute = 0.0
     try:
@@ -586,7 +587,7 @@ async def _maybe_corners(app: Application, g: Game) -> None:
     if meta.get("grade") == "C" and MIN_GRADE in ("A", "B"):
         log.info("отбор C — угловые %s (ждём %.1f)", g.id, cf["exp"])
         return
-    state.last_post[f"{g.id}:corners"] = time.time()
+    state.mark(corners_key)
     await broadcast(app, text, meta)
 
 
