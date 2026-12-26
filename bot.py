@@ -297,16 +297,30 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
         meta = card.get("meta") or {}
         g = by_id.get(str(meta.get("game_id")))
         if g is None:
+            # матч пропал из выдачи (закончился и ушёл из списка) — не держим карточку вечно
+            if time.time() - float(card.get("ts") or 0) > 6 * 3600:
+                log.warning("снимаю зависшую карточку: %s", key)
+                state.drop_card(key)
             continue
         if meta.get("market") not in settler.SETTLEABLE:
             state.drop_card(key)   # «гол в ближ. 5 мин» по счёту отрезка не проверить
             continue
         period = int(meta.get("period") or 0)
-        if not settler.period_is_final(g, period):
+        final = settler.period_is_final(g, period)
+        if not final and meta.get("sport") == "hockey" \
+                and "перерыв" in (g.status_text or "").lower():
+            final = True          # КХЛ: перерыв между периодами = отрезок закончился
+        if not final:
             continue
         pts = settler.period_points(g, period)
         if pts is None and meta.get("sport") == "soccer":
             pts = await _soccer_period_points(app, g, period)
+        if pts is None and meta.get("sport") == "hockey":
+            # КХЛ: счёт по периодам лежит не в ref, а в отдельном запросе
+            try:
+                pts = (await _hockey_period_scores(app, g)).get(period)
+            except Exception as e:
+                log.warning("периоды %s: %s", g.id, e)
         if pts is None:
             continue  # разбивки по отрезкам ещё нет — закроем на следующем скане
         h, a = pts
@@ -390,10 +404,16 @@ def _pick(cands: list[tuple]) -> tuple[str, float, str, dict]:
     Элемент cands: (текст ставки, вероятность, короткая метка, meta для расчёта итога).
     """
     good = [c for c in cands if 0.5 <= c[1] <= 0.85]
-    if not good:
-        return "", 0.0, "", {}
-    label, p, short, *rest = max(good, key=lambda x: x[1])
-    return label, p, short, (rest[0] if rest else {})
+    if good:
+        label, p, short, *rest = max(good, key=lambda x: x[1])
+        return label, p, short, (rest[0] if rest else {})
+    # в «разумный» диапазон ничего не попало — берём самый вероятный не-мусорный вариант,
+    # чтобы карточка всегда содержала ставку и по ней потом был итог
+    alt = [c for c in cands if 0.40 <= c[1] < 0.85]
+    if alt:
+        label, p, short, *rest = max(alt, key=lambda x: x[1])
+        return label, p, short, (rest[0] if rest else {})
+    return "", 0.0, "", {}
 
 
 def _mk_meta(g: Game, sport: str, period: int, period_label: str,

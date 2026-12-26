@@ -231,8 +231,11 @@ SPORT_RU = {"basketball": "🏀 баскетбол", "hockey": "🏒 хокке�
 
 def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ") -> str:
     """Пост-сводка для канала: цифры за сутки и за всё время."""
+    days = days or {}
+    if "days" in days and isinstance(days.get("days"), dict):
+        days = days["days"]          # передали весь state.stats — берём внутренний словарь
     today = day_key()
-    day = (days or {}).get(today) or empty_day()
+    day = days.get(today) or empty_day()
     total = merge_days(days)
 
     def block(d: dict) -> list[str]:
