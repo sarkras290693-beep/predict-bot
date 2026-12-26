@@ -315,12 +315,22 @@ async def ensure_epoch(app: Application) -> None:
     """Один раз после обновления: поставить пост-отсечку и обнулить отсчёт."""
     state: BotState = app.bot_data["state"]
     if _epoch(state):
+        if not state.stats.get("epoch_reset"):
+            # отсечка была (например, поставлена вручную) — чистим день, в котором она стоит
+            days = state.stats.setdefault("days", {})
+            days[settler.day_key(_epoch(state))] = settler.empty_day()
+            state.stats["epoch_reset"] = True
+            _save_json(config.DATA_DIR / "stats.json", state.stats)
+            log.info("отсечка: статистика дня обнулена под %s", state.stats.get("epoch_label"))
+            _note("отсечка: день обнулён, считаем заново")
         return
     moment = time.time()
     text = _epoch_text(moment)
     refs = await broadcast(app, text)
     state.stats["epoch"] = moment
     state.stats["epoch_label"] = _msk_stamp(moment) + " МСК"
+    state.stats.setdefault("days", {})[settler.day_key(moment)] = settler.empty_day()
+    state.stats["epoch_reset"] = True
     _save_json(config.DATA_DIR / "stats.json", state.stats)
     log.info("отсечка статистики: %s (постов: %d)", state.stats["epoch_label"], len(refs))
     _note(f"отсечка статистики: {state.stats['epoch_label']}")
