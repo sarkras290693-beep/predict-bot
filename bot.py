@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import datetime
 import json
 import logging
@@ -19,6 +20,12 @@ from typing import Optional
 import aiohttp
 from telegram import BotCommand, Update
 from telegram.error import Forbidden, TelegramError
+
+try:                                     # python-telegram-bot умеет отдавать точную паузу
+    from telegram.error import RetryAfter
+except Exception:                        # pragma: no cover
+    class RetryAfter(TelegramError):     # type: ignore
+        retry_after = 5
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 import config
@@ -184,13 +191,21 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
 
     # 1) Канал
     if config.CHANNEL:
-        try:
-            msg = await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
-            if msg is not None:
-                refs.append([msg.chat_id, msg.message_id])
-        except TelegramError as e:
-            log.warning("канал %s: %s — добавьте бота администратором с правом публикации",
-                        config.CHANNEL, e)
+        for attempt in (1, 2):
+            try:
+                msg = await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
+                if msg is not None:
+                    refs.append([msg.chat_id, msg.message_id])
+                break
+            except TelegramError as e:
+                pause = _flood_pause(e)
+                if pause and attempt == 1:
+                    log.warning("канал: притормозил на %.0f с (%s)", pause, e)
+                    await asyncio.sleep(pause)
+                    continue
+                log.warning("канал %s: %s — добавьте бота администратором с правом публикации",
+                            config.CHANNEL, e)
+                break
 
     # 2) Мессенджер MAX (если настроен)
     max_pub: Optional[MaxPublisher] = app.bot_data.get("max")
@@ -309,12 +324,26 @@ def _register_card_result(state: BotState, meta: dict, won: bool, total: int) ->
             log.exception("статистика линии %s", leg.get("name"))
 
 
+def _flood_pause(e: Exception) -> float:
+    """Сколько ждать, если Telegram просит притормозить (flood control)."""
+    msg = str(e)
+    if not (isinstance(e, RetryAfter) or "flood" in msg.lower() or "too many requests" in msg.lower()):
+        return 0.0
+    secs = float(getattr(e, "retry_after", 0) or 0)
+    if not secs:
+        m = re.search(r"retry in (\d+)", msg, re.I)
+        secs = float(m.group(1)) if m else 5.0
+    return max(1.0, min(30.0, secs))
+
+
 async def _append_itog(app: Application, card: dict, tail: str, key: str) -> bool:
     """Дописать итог во ВСЕ посты карточки. Возвращает True, если хоть один обновлён."""
     texts = card.get("texts") or {}
     refs = card.get("refs") or []
     done = 0
     for chat_id, message_id in refs:
+        if done:
+            await asyncio.sleep(0.6)
         base = texts.get(f"{chat_id}:{message_id}") or card.get("text") or ""
         new_text = (base + "\n\n" + tail) if base else tail
         for mode in ("Markdown", None):
@@ -330,12 +359,48 @@ async def _append_itog(app: Application, card: dict, tail: str, key: str) -> boo
                     break
                 log.warning("правка %s/%s (%s): %s", chat_id, message_id, mode, msg)
                 _note(f"правка поста {message_id} не удалась: {msg[:70]}")
+                pause = _flood_pause(e)
+                if pause:
+                    await asyncio.sleep(pause)
     if not done and refs:
         card["tries"] = int(card.get("tries") or 0) + 1
         if card["tries"] >= 5:
             _note(f"итог не удалось дописать за 5 попыток: {key}")
             return True          # сдаёмся, чтобы карточка не висела вечно
         return False
+    return True
+
+
+async def _settle_soccer_by_summary(app: Application, state: "BotState", key: str, card: dict) -> bool:
+    """Матч пропал из списка: у футбола считаем итог тайма по протоколу ESPN."""
+    meta = card.get("meta") or {}
+    src = meta.get("src") or {}
+    league_key, event_id = src.get("league_key"), src.get("event_id")
+    if not league_key or not event_id:
+        return False
+    session: aiohttp.ClientSession = app.bot_data.get("http")
+    if session is None:
+        return False
+    try:
+        summ = await fetch_soccer_summary(session, league_key, event_id)
+    except Exception as e:
+        log.warning("протокол %s: %s", event_id, e)
+        return False
+    if not summ.get("completed"):
+        return False
+    period = int(meta.get("period") or 0)
+    halves = summ.get("halves") or {}
+    pts = halves.get(period) or halves.get(str(period))
+    if not pts:
+        return False
+    h, a = int(pts[0]), int(pts[1])
+    won = settler.evaluate(meta, h, a)
+    tail = settler.result_line(meta, h, a, won)
+    if not await _append_itog(app, card, tail, key):
+        return True          # попробуем в следующий раз
+    _register_card_result(state, meta, won, h + a)
+    state.drop_card(key)
+    log.info("итог по протоколу: %s — %d:%d", key, h, a)
     return True
 
 
@@ -350,7 +415,10 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
         meta = card.get("meta") or {}
         g = by_id.get(str(meta.get("game_id")))
         if g is None:
-            # матч пропал из выдачи (закончился и ушёл из списка) — не держим карточку вечно
+            # матч ушёл из выдачи — у футбола пробуем закрыть по протоколу
+            if meta.get("sport") == "soccer" and await _settle_soccer_by_summary(app, state, key, card):
+                continue
+            # иначе не держим карточку вечно
             if time.time() - float(card.get("ts") or 0) > 6 * 3600:
                 log.warning("снимаю зависшую карточку: %s", key)
                 state.drop_card(key)
@@ -472,9 +540,11 @@ def _pick(cands: list[tuple]) -> tuple[str, float, str, dict]:
 def _mk_meta(g: Game, sport: str, period: int, period_label: str,
              market: str, line: float, pick: str, p: float) -> dict:
     """Описание ставки для последующего подсчёта итога."""
+    src = {k: g.ref.get(k) for k in ("league_key", "event_id", "game_id", "tournament")
+           if g.ref.get(k) is not None}
     return {"sport": sport, "game_id": g.id, "period": int(period),
             "period_label": period_label, "market": market,
-            "line": float(line), "bet_text": pick, "p": float(p)}
+            "line": float(line), "bet_text": pick, "p": float(p), "src": src}
 
 
 SEP = "━━━━━━━━━━━━━━━"

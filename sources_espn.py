@@ -276,7 +276,10 @@ async def fetch_soccer_summary(session: aiohttp.ClientSession, league_key: str, 
     data = await fetch_json(session, url)
     # точный счёт по таймам: ESPN отдаёт его в header.competitions[].competitors[].linescores
     halves: dict[int, tuple[int, int]] = {}
+    completed = False
     try:
+        comp0 = ((data.get("header") or {}).get("competitions") or [{}])[0]
+        completed = bool(((comp0.get("status") or {}).get("type") or {}).get("completed"))
         comp = ((data.get("header") or {}).get("competitions") or [{}])[0]
         home_ls = away_ls = None
         for c in comp.get("competitors") or []:
@@ -307,7 +310,7 @@ async def fetch_soccer_summary(session: aiohttp.ClientSession, league_key: str, 
         team = ((ke.get("team") or {}).get("displayName")
                 or ((ke.get("athletesInvolved") or [{}])[0].get("displayName")))
         goals.append({"minute": minute, "clock": clock, "team": team, "text": ke.get("text", "")})
-    return {"goals": goals, "halves": halves}
+    return {"goals": goals, "halves": halves, "completed": completed}
 
 
 # ---------------------------------------------------------------------------
