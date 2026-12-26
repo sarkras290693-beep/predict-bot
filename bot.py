@@ -541,7 +541,7 @@ def _corners_card(g: Game, cf: dict, tilt: signals.Tilt) -> tuple[str, dict]:
             f"📈 Темп: ~{cf['rate'] * 90:.0f} за матч · {press.note}"]
     lines = _head("🚩", g.league_ru or g.league, "угловые", f"{minute:.0f}'", score, subs)
     alts = [(f"тотал угловых больше {lg2['line']:.1f}", lg2["p"], "угловые")
-            for lg2 in legs[1:]]
+            for lg2 in legs if abs(lg2["line"] - line) > 1e-6]
     lines += _pick_block(f"тотал угловых больше {line:.1f}", p_sel, f"ТУ {line:.1f}", alts)
     lines += _ladder_block(legs, line, title="тотал угловых")
     lines += _calc_block(_selection_line(meta) + [
@@ -1047,6 +1047,8 @@ def _lead_line(g: Game) -> str:
 def _count_note(label: str) -> str:
     """Что именно считаем по этой ставке — простыми словами."""
     t = (label or "").lower()
+    if "угловых" in t:
+        return "сумма угловых за матч против линии"
     if "геймов" in t:
         return "сумма геймов обоих игроков за весь матч"
     if "счёт четверти, не матча" in t or "счёт периода, не матча" in t:
