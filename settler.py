@@ -8,7 +8,10 @@
 """
 from __future__ import annotations
 
+import os
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Any, Optional
 
 # какие рынки можно закрыть по счёту отрезка (остальные просто снимаем)
@@ -96,13 +99,12 @@ def evaluate(meta: dict, h: int, a: int) -> bool:
 
 
 def result_line(meta: dict, h: int, a: int, won: bool) -> str:
-    """Строка, которая дописывается к посту после окончания отрезка."""
+    """Итог, который дописывается в пост после окончания отрезка."""
     sport = meta.get("sport", "")
     unit = unit_word(sport, h + a)
-    plabel = meta.get("period_label") or "отрезка"
+    plabel = (meta.get("period_label") or "отрезка")
     bet = meta.get("bet_text") or "ставка"
     total = h + a
-    mark = "✅ ЗАШЛО" if won else "❌ НЕ ЗАШЛО"
     m = meta.get("market")
     if m in ("it_home_over", "it_away_over"):
         detail = f"{h}:{a} в разрезе команд"
@@ -112,13 +114,37 @@ def result_line(meta: dict, h: int, a: int, won: bool) -> str:
         detail = f"{h}:{a} — {total} {unit_word(sport, total)}"
     else:
         detail = f"{h}:{a} = {total} {unit_word(sport, total)}"
-    return (f"🏁 *Итог {plabel}*: {detail}\n"
-            f"{mark} — {bet}")
+
+    p = float(meta.get("p") or 0)
+    odds = (1.0 / p) if p > 0.02 else 0.0
+    if won:
+        money = f"💵 кф {odds:.2f} → *+{odds - 1:.2f} ед.*" if odds else "💵 ставка зашла"
+        mark = f"✅ *ЗАШЛО* — {bet}"
+    else:
+        money = f"💵 кф {odds:.2f} → *−1.00 ед.*" if odds else "💵 ставка не зашла"
+        mark = f"❌ *НЕ ЗАШЛО* — {bet}"
+    return "\n".join([
+        SEP2,
+        f"🏁 *ИТОГ · {plabel}*: {detail}",
+        mark,
+        money,
+    ])
 
 
 # ---------------------------------------------------------------------------
 # Статистика
 # ---------------------------------------------------------------------------
+
+def day_key(ts: float | None = None) -> str:
+    """Ключ дня статистики по Москве (а не по UTC раннера).
+
+    Сводка выходит в 06:00 МСК, поэтому «сегодня» должно считаться по МСК,
+    иначе ночные матчи попадают во вчерашний UTC-день и отчёт пишет «нет прогнозов».
+    """
+    tz = ZoneInfo(os.environ.get("SUMMARY_TZ", "Europe/Moscow"))
+    dt = datetime.fromtimestamp(ts, tz) if ts else datetime.now(tz)
+    return dt.strftime("%Y-%m-%d")
+
 
 def empty_day() -> dict:
     return {"cards": 0, "won": 0, "lost": 0, "staked": 0.0,
@@ -174,47 +200,51 @@ def winrate(day: dict) -> float:
     return (day.get("won", 0) / n * 100.0) if n else 0.0
 
 
+SEP2 = "━━━━━━━━━━━━━━━"
+
 SPORT_RU = {"basketball": "🏀 баскетбол", "hockey": "🏒 хоккей", "soccer": "⚽ футбол"}
 
 
-def summary_text(days: dict, title: str = "СВОДКА") -> str:
-    """Пост-сводка для канала: цифры за день и за всё время."""
-    today = time.strftime("%Y-%m-%d")
+def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ") -> str:
+    """Пост-сводка для канала: цифры за сутки и за всё время."""
+    today = day_key()
     day = (days or {}).get(today) or empty_day()
     total = merge_days(days)
 
-    def block(name: str, d: dict) -> list[str]:
+    def block(d: dict) -> list[str]:
         if not d.get("cards"):
-            return [f"*{name}*: пока нет закрытых прогнозов"]
+            return ["😴 Закрытых прогнозов пока нет — ждём матчи."]
         avg_odds = d["odds_sum"] / max(1, d["cards"])
+        r = roi(d)
+        arrow = "🟢" if r >= 0 else "🔴"
         return [
-            f"*{name}*",
-            f"• Прогнозов: {d['cards']} · зашло {d['won']} · не зашло {d['lost']}",
-            f"• Проходимость: {winrate(d):.0f}%",
-            f"• Средний кф: ~{avg_odds:.2f}",
-            f"• ROI (флэт 1 ед.): {roi(d):+.1f}%",
+            f"✅ Зашло: *{d['won']}* ┃ ❌ Мимо: *{d['lost']}*",
+            f"🎯 Проходимость: *{winrate(d):.0f}%*",
+            f"{arrow} ROI: *{r:+.1f}%* (флэт 1 ед.)",
+            f"📈 Средний кф: ~{avg_odds:.2f}",
         ]
 
-    lines = [f"📊 *{title}*", ""]
-    lines += block("За сегодня", day)
-    lines.append("")
-    if total["cards"] > day["cards"]:
-        lines += block("За всё время", total)
-        lines.append("")
+    dd, mm = today[8:10], today[5:7]
+    lines = [f"📊 *{title}*", SEP2,
+             f"🗓 {dd}.{mm} · закрыто прогнозов: *{day['cards']}*", ""]
+    lines += block(day)
 
     by = day.get("by_sport") or {}
     parts = []
     for key, sp in by.items():
         if not sp.get("cards"):
             continue
-        wr = sp["won"] / sp["cards"] * 100.0
         r = (sp["returned"] - sp["staked"]) / sp["staked"] * 100.0 if sp["staked"] else 0.0
-        parts.append(f"{SPORT_RU.get(key, key)}: {sp['won']}/{sp['cards']} · ROI {r:+.0f}%")
+        mark = "🟢" if r >= 0 else "🔴"
+        parts.append(f"{SPORT_RU.get(key, key)}: {sp['won']}/{sp['cards']} · "
+                     f"{mark} {r:+.0f}%")
     if parts:
-        lines += ["*По видам спорта*", *[f"• {p}" for p in parts], ""]
+        lines += ["", "🧩 *По видам спорта*"] + [f"├ {p}" if i < len(parts) - 1 else f"└ {p}"
+                                                for i, p in enumerate(parts)]
 
-    lines += [
-        "_Считаем по закрытым прогнозам: 1 единица на ставку, кф = 1/вероятность модели. "
-        "ROI — это прибыль на оборот, а не гарантия._",
-    ]
+    if total["cards"] > day["cards"]:
+        lines += ["", "📚 *За всё время*"] + block(total)
+
+    lines += ["", "_Считаем по закрытым прогнозам: 1 единица на ставку, "
+                  "кф = 1/вероятность модели. ROI — прибыль на оборот, не гарантия._"]
     return "\n".join(lines)

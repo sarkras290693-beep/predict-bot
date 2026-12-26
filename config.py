@@ -120,6 +120,7 @@ SOCCER_LEAGUES: dict[str, dict] = {
     "idn.1": {"name": "Лига 1 Индонезии", "avg_total": 2.55},
     "sgp.1": {"name": "Премьер-лига Сингапура", "avg_total": 2.70},
     "ind.1": {"name": "И-Лига Индии", "avg_total": 2.60},
+    "aus.1": {"name": "A-Лига Австралии", "avg_total": 2.90},
     "nga.1": {"name": "Премьер-лига Нигерии", "avg_total": 2.40},
     # --- Сборные ---
     "fifa.world": {"name": "Чемпионат мира", "avg_total": 2.60},
@@ -170,7 +171,7 @@ HALF_MINUTES = 45.0
 
 # --- Служебное -------------------------------------------------------------
 # Во сколько по Москве публиковать сводку дня (итоги, проходимость, ROI)
-SUMMARY_HOUR = int(os.environ.get("SUMMARY_HOUR", "6"))
+SUMMARY_HOUR = int(os.environ.get("SUMMARY_HOUR", "10"))
 SUMMARY_MINUTE = int(os.environ.get("SUMMARY_MINUTE", "0"))
 SUMMARY_TZ = os.environ.get("SUMMARY_TZ", "Europe/Moscow")
 
