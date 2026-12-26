@@ -104,6 +104,7 @@ class BotState:
         self.khl_table: dict[str, tuple[float, float, int]] = {}
         self.khl_table_ts: float = 0.0
         self.last_scan: float = time.time()
+        self.last_post: dict[str, float] = {}   # матч -> когда последний раз писали карточку
         # отправленные, но ещё не закрытые карточки: key -> {meta, text, refs, ts}
         self.cards: dict[str, dict] = _load_json(config.DATA_DIR / "cards.json", {})
         # статистика по дням: {"days": {"2026-12-25": {...}}}
@@ -180,6 +181,11 @@ class BotState:
 # Рассылка
 # ---------------------------------------------------------------------------
 
+def _too_soon(state: "BotState", game_id: str, gap: float = 120.0) -> bool:
+    """Карточку по этому матчу писали только что — не засоряем канал."""
+    return time.time() - float(state.last_post.get(str(game_id), 0.0)) < gap
+
+
 async def broadcast(app: Application, text: str, meta: Optional[dict] = None) -> None:
     """Отправить прогноз: в канал (если настроен) и личным подписчикам.
 
@@ -235,6 +241,8 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
 
     if meta and refs:
         state.add_card(_card_key(meta), meta, text, refs)
+        if meta.get("game_id"):
+            state.last_post[str(meta["game_id"])] = time.time()
 
 
 def _note(msg: str) -> None:
@@ -343,7 +351,7 @@ async def _append_itog(app: Application, card: dict, tail: str, key: str) -> boo
     done = 0
     for chat_id, message_id in refs:
         if done:
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(1.2)   # Telegram: не больше ~1 правки в секунду на канал
         base = texts.get(f"{chat_id}:{message_id}") or card.get("text") or ""
         new_text = (base + "\n\n" + tail) if base else tail
         for mode in ("Markdown", None):
@@ -364,9 +372,10 @@ async def _append_itog(app: Application, card: dict, tail: str, key: str) -> boo
                     await asyncio.sleep(pause)
     if not done and refs:
         card["tries"] = int(card.get("tries") or 0) + 1
-        if card["tries"] >= 5:
-            _note(f"итог не удалось дописать за 5 попыток: {key}")
-            return True          # сдаёмся, чтобы карточка не висела вечно
+        # пробуем долго: Telegram любит отвечать «flood control», когда карточек много
+        if card["tries"] >= 12 and time.time() - float(card.get("ts") or 0) > 3 * 3600:
+            _note(f"итог не удалось дописать за 12 попыток: {key}")
+            return True
         return False
     return True
 
@@ -1166,6 +1175,8 @@ async def handle_hockey(app: Application, g: Game) -> None:
     state.goals_seen[(g.id, period)] = goals_in_period
     if prev is None or sum(goals_in_period) <= sum(prev):
         return
+    if _too_soon(state, g.id):
+        return                      # только что писали по этому матчу — не спамим
     f = _hockey_forecast(app, g, period, elapsed, periods)
     if f:
         text, meta = _hockey_period_goal_text(g, f, period, goals_in_period)
@@ -1324,7 +1335,7 @@ async def handle_soccer(app: Application, g: Game) -> None:
     prev = state.prev_score.get(g.id)
     state.prev_score[g.id] = cur
     if prev is not None and cur != prev:
-        if state.mark(f"{g.id}:h{half}:g:{cur[0]}:{cur[1]}"):
+        if state.mark(f"{g.id}:h{half}:g:{cur[0]}:{cur[1]}") and not _too_soon(state, g.id):
             f, _ = await _soccer_half_forecast(app, g, half)
             if f:
                 text, meta = _soccer_goal_text(g, f, half)
