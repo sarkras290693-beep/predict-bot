@@ -907,7 +907,8 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
     p_base = float((pick_meta or {}).get("p") or (legs[len(legs) // 2]["p"] if legs else 0.0))
     discrete = _is_count(sport)
     min_under = 25.0 if sport == "basketball" else 1.0
-    under = (bool(mb) and mb.get("edge") is not None and mb["edge"] <= -0.10
+    under = (bool(mb) and mb.get("edge") is not None
+             and mb["edge"] <= -config.UNDER_FLIP_EDGE
              and mean >= min_under)      # на пустом отрезке «меньше» играть нечем
     if tilt.ok:
         mean = max(0.0, scored + max(0.0, mean - scored) * tilt.k)
