@@ -112,6 +112,8 @@ class BotState:
         self.cards: dict[str, dict] = _load_json(config.DATA_DIR / "cards.json", {})
         # статистика по дням: {"days": {"2026-12-25": {...}}}
         self.stats: dict[str, dict] = _load_json(config.DATA_DIR / "stats.json", {})
+        self.bans: set[tuple[str, str]] = set()      # рынки под автобаном
+        self.bans_ts: float = 0.0
 
     # --- карточки и статистика -------------------------------------------
     def add_card(self, key: str, meta: dict, text: str, refs: list) -> None:
@@ -153,6 +155,16 @@ class BotState:
         day_key = settler.day_key()
         day = days.get(day_key) or settler.empty_day()
         days[day_key] = settler.add_result(day, meta, won)
+        # построчная история: по ней считаются калибровка, рынки и автобан
+        p = float(meta.get("p") or 0.0)
+        rows = self.stats.setdefault("results", [])
+        rows.append({"ts": round(float(ts or time.time()), 1),
+                     "sport": meta.get("sport"), "market": meta.get("market"),
+                     "grade": meta.get("grade") or "—",
+                     "p": round(p, 4),
+                     "odds": round((1.0 / p) if p > 0.02 else 1.0, 3),
+                     "won": bool(won)})
+        del rows[:-4000]
         _save_json(config.DATA_DIR / "stats.json", self.stats)
 
     def mark(self, key: str) -> bool:
@@ -509,7 +521,7 @@ def _corners_card(g: Game, cf: dict, tilt: signals.Tilt) -> tuple[str, dict]:
     line, p_sel = None, 0.0
     cand = math.floor(exp - 0.35 * sd) + 0.5
     while cand <= exp + 1.5:
-        p = _prob_over(cand, exp, sd, True)
+        p = _shrink(_prob_over(cand, exp, sd, True), "corners")
         if 0.50 <= p <= min(0.66, _P_CAP):
             line, p_sel = cand, p
             break
@@ -520,16 +532,16 @@ def _corners_card(g: Game, cf: dict, tilt: signals.Tilt) -> tuple[str, dict]:
     legs: list[dict] = []
     for name, off in (("🟢 надёжный", -1.0), ("🟡 средний", 0.0), ("🔴 риск", 1.0)):
         ln = max(0.5, line + off)
-        pp = min(0.95, max(0.03, _prob_over(ln, exp, sd, True)))
+        pp = _shrink(min(0.95, max(0.03, _prob_over(ln, exp, sd, True))), "corners")
         odds = (1.0 / pp) if pp > 0.02 else 0.0
         if odds and odds < MIN_ODDS - 1e-9:
             continue                       # мелкий кэф не показываем
         legs.append({"key": name, "name": name, "line": ln, "p": pp, "odds": odds,
                      "payout": (config.STAKE_RUB * odds) if odds else 0.0,
                      "stake": config.STAKE_RUB})
-    grade = "A" if p_sel >= 0.60 else ("B" if p_sel >= 0.52 else "C")
+    grade = _grade(p_sel, p_sel, tilt, 0.35, None)
     if len(legs) < 2:
-        grade = "C"
+        grade = "C"                 # без ступеней линии карточка не нужна
     meta = _mk_meta(g, "soccer", 0, "матча (угловые)", "total_over", line,
                     f"тотал угловых больше {line:.1f}", p_sel)
     meta.update(unit="corners", grade=grade, legs=legs, stake=config.STAKE_RUB,
@@ -584,11 +596,11 @@ async def _maybe_corners(app: Application, g: Game) -> None:
         return
     tilt = await _tilt_for(app, g, ctx)
     text, meta = _corners_card(g, cf, tilt)
-    if meta.get("grade") == "C" and MIN_GRADE in ("A", "B"):
-        log.info("отбор C — угловые %s (ждём %.1f)", g.id, cf["exp"])
+    if MIN_GRADE in ("A", "B") and not _gate(app, corners_key, meta, "угловых"):
         return
     state.mark(corners_key)
     await broadcast(app, text, meta)
+    _bump_published(state)
 
 
 async def _settle_corners(app: Application) -> None:
@@ -855,19 +867,27 @@ async def _tilt_for(app: Application, g: Game, ctx: Optional[dict] = None) -> si
 def _grade(p: float, p_base: float, tilt: signals.Tilt, gap: float,
            mb: Optional[dict] = None, under: bool = False) -> str:
     """A — сигналы и модель согласны и есть перевес против конторы; C — не берём."""
-    if p < 0.33 or (1.0 / p if p > 0.02 else 99) < MIN_ODDS - 1e-9:
-        return "C"                        # мелкий кэф или мало вероятности — пропуск
+    if p <= 0.02:
+        return "C"
+    if (1.0 / p) < MIN_ODDS - 1e-9:
+        return "C"                        # кэф ниже минимального
+    if p < config.MIN_P_CARD:
+        return "C"                        # кэф выше 2.00 — андердог, не берём
     edge = None
     if mb is not None and mb.get("edge") is not None:
         edge = (-mb["edge"]) if under else mb["edge"]
-        if edge <= -0.06:            # контора против нашей стороны — не спорим
-            return "C"
-    strong = True if edge is None else edge >= 0.03
-    need_gap = 0.28 if p < 0.45 else 0.40
-    if tilt.ok and p >= 0.45 and gap >= need_gap and strong and (p - p_base) >= -0.02:
+        if edge < config.MIN_EDGE:
+            return "C"                    # линия конторы не даёт перевеса — не спорим
+    p_ok = p >= config.GOOD_P_CARD
+    if edge is None:
+        # линии нет: без перевеса берём только заведомо сильные вероятности
+        if p_ok and tilt.ok and gap >= 0.30 and (p - p_base) >= -0.02:
+            return "A"
+        return "B" if p_ok else "C"
+    if p_ok and tilt.ok and gap >= 0.35 and edge >= config.STRONG_EDGE and (p - p_base) >= -0.02:
         return "A"
-    if p >= 0.46 or (p >= 0.33 and (edge is None or edge >= 0.02)):
-        return "B"                     # у жирных линий нужен перевес против конторы
+    if p_ok or edge >= 0.04:
+        return "B"
     return "C"
 
 
@@ -893,6 +913,15 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
         mean = max(0.0, scored + max(0.0, mean - scored) * tilt.k)
 
     legs = (_under_legs if under else _ladder)(mean, sd, step, config.STAKE_RUB, discrete)
+    # калибровка вида спорта: сжимаем уверенность, кэф пересчитываем от честной p
+    if sport in config.SPORT_SHRINK:
+        fixed = []
+        for l in legs:
+            p_sh = _shrink(float(l["p"]), sport)
+            if p_sh <= 0.02:
+                continue
+            fixed.append(dict(l, p=p_sh, odds=1.0 / p_sh))
+        legs = fixed
     legs = [l for l in legs if l["odds"] >= MIN_ODDS - 1e-9]
     if not legs:
         return [], {}, "C"                  # ни один вариант не даёт нужный кэф
@@ -913,6 +942,8 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
         if meta_factory is not None:
             pick_meta = meta_factory(line, p_adj, market)
 
+    p_adj = _shrink(p_adj, sport)
+    p_base = _shrink(p_base, sport)
     gap = ((line - mean) if under else (mean - line)) / sd if sd > 0 else 0.0
     grade = _grade(p_adj, p_base, tilt, gap, mb, under)
     if pick_meta:
@@ -1772,6 +1803,90 @@ def khl_client(app: Application) -> KhlClient:
 _C_LOGGED: dict[str, float] = {}
 
 
+def _shrink(p: float, sport: str) -> float:
+    """Сжимаем уверенность модели по фактической калибровке вида спорта."""
+    k = float(config.SPORT_SHRINK.get(sport, 1.0))
+    if k >= 0.999:
+        return p
+    return max(0.0, min(1.0, 0.5 + (p - 0.5) * k))
+
+
+def _bans(state: BotState) -> set:
+    """Рынки, которые сами себя дискредитировали: много карточек и минусовой ROI."""
+    now = time.time()
+    if now - state.bans_ts < 600:
+        return state.bans
+    agg: dict[tuple[str, str], list[float]] = {}
+    for r in state.stats.get("results") or []:
+        key = (r.get("sport") or "?", r.get("market") or "?")
+        a = agg.setdefault(key, [0.0, 0.0, 0.0])
+        a[0] += 1
+        a[1] += 1.0
+        if r.get("won"):
+            a[2] += float(r.get("odds") or 0.0)
+    bans = set()
+    for key, (n, st, ret) in agg.items():
+        if n >= config.AUTO_BAN_MIN and st > 0 and (ret - st) / st * 100.0 < config.AUTO_BAN_ROI:
+            bans.add(key)
+            log.info("автобан рынка %s: %d карточек, ROI %+.0f%%", key, int(n),
+                     (ret - st) / st * 100.0)
+    state.bans = bans
+    state.bans_ts = now
+    return bans
+
+
+def _published_today(state: BotState) -> int:
+    day = settler.day_key()
+    return int((state.stats.get("published") or {}).get(day, 0))
+
+
+def _bump_published(state: BotState) -> None:
+    day = settler.day_key()
+    pub = state.stats.setdefault("published", {})
+    pub[day] = int(pub.get(day, 0)) + 1
+    # чистим старое, чтобы файл не рос
+    for k in sorted(pub)[:-14]:
+        pub.pop(k, None)
+    _save_json(config.DATA_DIR / "stats.json", state.stats)
+
+
+def _final_grade(meta: dict) -> str:
+    """Оценка карточки: считаем сами, если построитель её не поставил."""
+    grade = (meta or {}).get("grade")
+    if grade in ("A", "B", "C"):
+        return grade
+    p = float((meta or {}).get("p") or 0.0)
+    if p < config.MIN_P_CARD:
+        return "C"
+    edge = (meta or {}).get("edge")
+    if edge is not None and float(edge) < config.MIN_EDGE:
+        return "C"
+    return "B" if p >= config.GOOD_P_CARD else "C"
+
+
+def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
+    """Общий фильтр публикации: оценка, автобан рынка, дневной лимит."""
+    state: BotState = app.bot_data["state"]
+    meta = meta or {}
+    grade = _final_grade(meta)
+    meta["grade"] = grade
+    if grade == "C":
+        _log_skip(key, f"отбор C: пропуск {what} · {key} · "
+                       f"{meta.get('signals') or 'нет данных'} · перевес {meta.get('edge')}")
+        return False
+    sport, market = meta.get("sport"), meta.get("market")
+    if (sport, market) in _bans(state):
+        _log_skip(key, f"автобан рынка {sport}:{market} · пропуск {what} · {key}")
+        return False
+    pub = _published_today(state)
+    if pub >= config.MAX_CARDS_PER_DAY:
+        edge = meta.get("edge")
+        if grade != "A" or edge is None or float(edge) < config.STRONG_EDGE:
+            _log_skip(key, f"дневной лимит {pub}/{config.MAX_CARDS_PER_DAY}: пропуск {what} · {key}")
+            return False
+    return True
+
+
 def _log_skip(key: str, msg: str) -> None:
     """Пишем причину пропуска не чаще раза в 3 минуты на один отрезок."""
     now = time.time()
@@ -1790,13 +1905,11 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
     появляются данные (удары, броски, перевес), карточка выйдет на следующем скане.
     """
     state: BotState = app.bot_data["state"]
-    if (not meta or meta.get("grade") == "C") and MIN_GRADE in ("A", "B"):
-        _log_skip(key, f"отбор C: пропуск {what} · {key} · "
-                       f"{(meta or {}).get('signals') or 'нет данных'} · "
-                       f"перевес {(meta or {}).get('edge')}")
+    if MIN_GRADE in ("A", "B") and not _gate(app, key, meta, what):
         return False
     state.mark(key)
     await broadcast(app, text, meta)
+    _bump_published(state)
     return True
 
 
@@ -1905,11 +2018,18 @@ def _tennis_text(m: sources_tennis.TennisMatch, f: TennisForecast,
                   f"{m.p1} — {m.p2}", subs)
 
     legs = _ladder(f.exp_total, f.sd_total, 1.0, config.STAKE_RUB)
+    legs = [dict(l, p=_shrink(float(l["p"]), "tennis")) for l in legs]
+    legs = [dict(l, odds=(1.0 / l["p"]), payout=(config.STAKE_RUB / l["p"]),
+                 profit=(config.STAKE_RUB / l["p"] - config.STAKE_RUB))
+            for l in legs if l["p"] > 0.02]
+    if not legs:
+        return "", {}
     main = legs[1] if len(legs) > 1 else legs[0]
     label = f"тотал геймов в матче больше {main['line']:.1f} (оба игрока вместе)"
     meta = {"sport": "tennis", "game_id": m.id, "period": 0, "period_label": "матча",
             "market": "total_over", "line": float(main["line"]), "bet_text": label,
-            "p": float(main["p"]), "legs": legs, "stake": config.STAKE_RUB}
+            "p": float(main["p"]), "legs": legs, "stake": config.STAKE_RUB,
+            "grade": ("B" if float(main["p"]) >= config.GOOD_P_CARD else "C")}
 
     lines += _pick_block(label, main["p"], f"ТБ {main['line']:.1f} геймов", [])
     lines += _ladder_block(legs, main["line"])
@@ -1934,17 +2054,23 @@ async def handle_tennis(app: Application, m: sources_tennis.TennisMatch) -> None
     b = sum(1 for g1, g2 in done if g2 > g1)
     cur = sum(m.current_games)
 
-    if state.mark(f"t:{m.id}:s{m.set_no}"):
+    key = f"t:{m.id}:s{m.set_no}"
+    if key not in state.sent:
         f = forecast_tennis_total(m.games_total, cur, a, b, m.best_of)
         text, meta = _tennis_text(m, f)
-        if meta:
+        if meta and _gate(app, key, meta, "тенниса"):
+            state.mark(key)
             await broadcast(app, text, meta)
+            _bump_published(state)
         return
-    if cur >= 6 and state.mark(f"t:{m.id}:s{m.set_no}:mid"):
+    mid = f"{key}:mid"
+    if cur >= 6 and mid not in state.sent:
         f = forecast_tennis_total(m.games_total, cur, a, b, m.best_of)
         text, meta = _tennis_text(m, f, update=True)
-        if meta:
+        if meta and _gate(app, mid, meta, "тенниса"):
+            state.mark(mid)
             await broadcast(app, text, meta)
+            _bump_published(state)
 
 
 async def settle_tennis_cards(app: Application, matches: list) -> None:

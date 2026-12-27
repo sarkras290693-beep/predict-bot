@@ -211,6 +211,23 @@ def add_result(day: dict, meta: dict, won: bool) -> dict:
     if won:
         bg["won"] += 1
         bg["returned"] += odds
+    # разрез по рынкам: сразу видно, какой рынок течёт (тотал, победитель отрезка…)
+    mk = f"{sport}:{meta.get('market') or '?'}"
+    bm = d.setdefault("by_market", {}).setdefault(
+        mk, {"cards": 0, "won": 0, "staked": 0.0, "returned": 0.0})
+    bm["cards"] += 1
+    bm["staked"] += 1.0
+    if won:
+        bm["won"] += 1
+        bm["returned"] += odds
+    # калибровка: заявляли p, сколько реально зашло — по корзинам вероятности
+    bucket = ("0.50-0.55" if p < 0.55 else "0.55-0.60" if p < 0.60 else
+              "0.60-0.65" if p < 0.65 else "0.65+")
+    bp = d.setdefault("by_p", {}).setdefault(bucket, {"cards": 0, "won": 0, "p_sum": 0.0})
+    bp["cards"] += 1
+    bp["p_sum"] += p
+    if won:
+        bp["won"] += 1
     return d
 
 
@@ -309,6 +326,46 @@ def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ", epoch:
     if gparts:
         lines += ["", "🎚 *По отбору*"] + [f"├ {p}" if i < len(gparts) - 1 else f"└ {p}"
                                           for i, p in enumerate(gparts)]
+
+    # калибровка: заявленная вероятность против фактической проходимости
+    bp = day.get("by_p") or {}
+    cal = []
+    for key in ("0.50-0.55", "0.55-0.60", "0.60-0.65", "0.65+"):
+        b = bp.get(key)
+        if not b or not b.get("cards"):
+            continue
+        claim = b["p_sum"] / b["cards"] * 100.0
+        fact = b["won"] / b["cards"] * 100.0
+        delta = fact - claim
+        mark = "🟢" if delta >= -1.5 else ("🟡" if delta >= -5 else "🔴")
+        cal.append(f"{key}: заявляли {claim:.0f}% → зашло {fact:.0f}% {mark} "
+                   f"({b['won']}/{b['cards']})")
+    if cal:
+        lines += ["", "🧪 *Калибровка модели*"] + [f"├ {c}" if i < len(cal) - 1 else f"└ {c}"
+                                                   for i, c in enumerate(cal)]
+
+    # рынки: где реально зарабатываем, а где течёт
+    bm = day.get("by_market") or {}
+    MARKET_RU = {"basketball:total_over": "🏀 тотал больше", "basketball:total_under": "🏀 тотал меньше",
+                 "basketball:home_more": "🏀 хозяева больше", "basketball:away_more": "🏀 гости больше",
+                 "basketball:it_home_over": "🏀 ИТБ хозяев", "basketball:it_away_over": "🏀 ИТБ гостей",
+                 "soccer:total_over": "⚽ тотал больше", "soccer:total_under": "⚽ тотал меньше",
+                 "soccer:goal_in_period": "⚽ гол в отрезке", "soccer:home_more": "⚽ хозяева больше",
+                 "soccer:away_more": "⚽ гости больше", "soccer:it_home_over": "⚽ ИТБ хозяев",
+                 "soccer:it_away_over": "⚽ ИТБ гостей", "soccer:both_min": "⚽ обе забьют+",
+                 "hockey:total_over": "🏒 тотал больше", "hockey:total_under": "🏒 тотал меньше",
+                 "hockey:goal_in_period": "🏒 гол в периоде", "hockey:btts": "🏒 обе забросят",
+                 "corners:total_over": "🚩 угловые больше", "tennis:total_over": "🎾 геймы больше"}
+    rows = []
+    for key, m in sorted(bm.items(), key=lambda kv: -kv[1].get("cards", 0))[:5]:
+        if not m.get("staked"):
+            continue
+        r = (m["returned"] - m["staked"]) / m["staked"] * 100.0
+        mark = "🟢" if r >= 0 else "🔴"
+        rows.append(f"{MARKET_RU.get(key, key)}: {m['won']}/{m['cards']} · {mark} {r:+.0f}%")
+    if rows:
+        lines += ["", "🧩 *Рынки за день*"] + [f"├ {r}" if i < len(rows) - 1 else f"└ {r}"
+                                               for i, r in enumerate(rows)]
 
     if total["cards"] > day["cards"]:
         lines += ["", "📚 *За всё время*"] + block(total)
