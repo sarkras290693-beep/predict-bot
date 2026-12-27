@@ -261,15 +261,18 @@ SPORT_RU = {"basketball": "🏀 баскетбол", "hockey": "🏒 хокке�
              "tennis": "🎾 теннис"}
 
 
-def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ", epoch: float = 0.0) -> str:
+def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ", epoch: float = 0.0,
+                 qepoch: float = 0.0) -> str:
     """Пост-сводка для канала: цифры за сутки и за всё время.
 
     epoch — момент пост-отсечки: всё, что закрыто раньше, в отчёт не попадает,
     чтобы старые прогнозы не смешивались с новыми.
     """
     days = days or {}
+    results: list = []
     if "days" in days and isinstance(days.get("days"), dict):
         epoch = float(days.get("epoch") or epoch or 0.0)
+        results = list(days.get("results") or [])
         days = days["days"]          # передали весь state.stats — берём внутренний словарь
     if epoch:
         epoch_day = day_key(epoch)
@@ -366,6 +369,19 @@ def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ", epoch:
     if rows:
         lines += ["", "🧩 *Рынки за день*"] + [f"├ {r}" if i < len(rows) - 1 else f"└ {r}"
                                                for i, r in enumerate(rows)]
+
+    # отдельно — как работает отбор после апгрейда (старые карточки не в счёт)
+    if qepoch:
+        fresh = [r for r in results if float(r.get("ts") or 0.0) >= float(qepoch)]
+        if len(fresh) >= 5:
+            won = sum(1 for r in fresh if r.get("won"))
+            staked = float(len(fresh))
+            ret = sum(float(r.get("odds") or 0) for r in fresh if r.get("won"))
+            mark = "🟢" if ret - staked >= 0 else "🔴"
+            stamp = datetime.fromtimestamp(qepoch, ZoneInfo(os.environ.get("SUMMARY_TZ", "Europe/Moscow"))).strftime("%d.%m %H:%M")
+            lines += ["", f"🚀 *После апгрейда* (с {stamp} МСК)",
+                      f"└ {won}/{len(fresh)} · {won / len(fresh) * 100:.0f}% · "
+                      f"{mark} ROI {(ret - staked) / staked * 100:+.0f}%"]
 
     if total["cards"] > day["cards"]:
         lines += ["", "📚 *За всё время*"] + block(total)

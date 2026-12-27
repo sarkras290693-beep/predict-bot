@@ -1811,13 +1811,30 @@ def _shrink(p: float, sport: str) -> float:
     return max(0.0, min(1.0, 0.5 + (p - 0.5) * k))
 
 
+def _qepoch(state: BotState) -> float:
+    """Момент, с которого считаем качество рынков (после последнего апгрейда отбора).
+
+    Старые карточки не должны банить рынки: до правок отбор был мягче, и его
+    провалы к новым правилам отношения не имеют.
+    """
+    q = float(state.stats.get("qepoch") or 0.0)
+    if not q:
+        q = time.time()
+        state.stats["qepoch"] = q
+        _save_json(config.DATA_DIR / "stats.json", state.stats)
+    return q
+
+
 def _bans(state: BotState) -> set:
     """Рынки, которые сами себя дискредитировали: много карточек и минусовой ROI."""
     now = time.time()
     if now - state.bans_ts < 600:
         return state.bans
+    q = _qepoch(state)
     agg: dict[tuple[str, str], list[float]] = {}
     for r in state.stats.get("results") or []:
+        if float(r.get("ts") or 0.0) < q:
+            continue
         key = (r.get("sport") or "?", r.get("market") or "?")
         a = agg.setdefault(key, [0.0, 0.0, 0.0])
         a[0] += 1
@@ -2483,7 +2500,8 @@ async def cmd_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def post_summary(app: Application, manual: bool = False) -> None:
     """Сводка дня в канал: сколько прогнозов закрыто, проходимость, ROI."""
     state: BotState = app.bot_data["state"]
-    text = settler.summary_text(state.stats, epoch=_epoch(state))
+    text = settler.summary_text(state.stats, epoch=_epoch(state),
+                                qepoch=_qepoch(state))
     if config.CHANNEL:
         try:
             await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
@@ -2560,7 +2578,8 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Показать статистику по закрытым прогнозам прямо в чате."""
     state: BotState = context.application.bot_data["state"]
     await update.message.reply_text(
-        settler.summary_text(state.stats, title="СТАТИСТИКА", epoch=_epoch(state)),
+        settler.summary_text(state.stats, title="СТАТИСТИКА", epoch=_epoch(state),
+                             qepoch=_qepoch(state)),
         parse_mode="Markdown")
 
 
