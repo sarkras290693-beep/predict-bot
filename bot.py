@@ -1958,7 +1958,10 @@ async def handle_hockey(app: Application, g: Game) -> None:
     f = _hockey_forecast(app, g, period, elapsed, periods)
     if f:
         text, meta = _hockey_period_goal_text(g, f, period, goals_in_period)
-        await broadcast(app, text, meta)
+        gkey = f"{g.id}:p{period}:g{sum(goals_in_period)}"
+        if _gate(app, gkey, meta, "хоккея (после шайбы)"):
+            state.mark(gkey)
+            await broadcast(app, text, meta)
 
 
 async def handle_basketball(app: Application, g: Game) -> None:
@@ -2139,11 +2142,14 @@ async def handle_soccer(app: Application, g: Game) -> None:
     prev = state.prev_score.get(g.id)
     state.prev_score[g.id] = cur
     if prev is not None and cur != prev:
-        if state.mark(f"{g.id}:h{half}:g:{cur[0]}:{cur[1]}") and not _too_soon(state, g.id):
+        gkey = f"{g.id}:h{half}:g:{cur[0]}:{cur[1]}"
+        if gkey not in state.sent and not _too_soon(state, g.id):
             f, _ = await _soccer_half_forecast(app, g, half)
             if f:
                 text, meta = _soccer_goal_text(g, f, half)
-                await broadcast(app, text, meta)
+                if _gate(app, gkey, meta, "футбола (после гола)"):
+                    state.mark(gkey)
+                    await broadcast(app, text, meta)
 
     # отдельный рынок: тотал угловых (одна карточка на матч, по высокому темпу)
     try:
