@@ -1927,10 +1927,24 @@ def _published_today(state: BotState) -> int:
     return int((state.stats.get("published") or {}).get(day, 0))
 
 
+def _pub_times(state: BotState) -> list[float]:
+    """Метки публикаций за сутки — по ним считаем часовой лимит."""
+    now = time.time()
+    ts = [float(t) for t in (state.stats.get("pub_ts") or []) if now - float(t) < 86400]
+    state.stats["pub_ts"] = ts
+    return ts
+
+
+def _published_last_hour(state: BotState) -> int:
+    now = time.time()
+    return sum(1 for t in _pub_times(state) if now - t < 3600)
+
+
 def _bump_published(state: BotState) -> None:
     day = settler.day_key()
     pub = state.stats.setdefault("published", {})
     pub[day] = int(pub.get(day, 0)) + 1
+    _pub_times(state).append(time.time())
     # чистим старое, чтобы файл не рос
     for k in sorted(pub)[:-14]:
         pub.pop(k, None)
@@ -1967,12 +1981,16 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
     if (sport, market) in _bans(state):
         _log_skip(key, f"автобан рынка {sport}:{market} · пропуск {what} · {key}")
         return False
+    edge = meta.get("edge")
+    strong_a = (grade == "A" and edge is not None and float(edge) >= config.STRONG_EDGE)
+    hour = _published_last_hour(state)
+    if hour >= config.MAX_CARDS_PER_HOUR and not strong_a:
+        _log_skip(key, f"часовой лимит {hour}/{config.MAX_CARDS_PER_HOUR}: пропуск {what} · {key}")
+        return False
     pub = _published_today(state)
-    if pub >= config.MAX_CARDS_PER_DAY:
-        edge = meta.get("edge")
-        if grade != "A" or edge is None or float(edge) < config.STRONG_EDGE:
-            _log_skip(key, f"дневной лимит {pub}/{config.MAX_CARDS_PER_DAY}: пропуск {what} · {key}")
-            return False
+    if pub >= config.MAX_CARDS_PER_DAY and not strong_a:
+        _log_skip(key, f"дневной лимит {pub}/{config.MAX_CARDS_PER_DAY}: пропуск {what} · {key}")
+        return False
     return True
 
 
