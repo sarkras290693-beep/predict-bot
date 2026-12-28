@@ -160,6 +160,7 @@ class BotState:
         rows = self.stats.setdefault("results", [])
         rows.append({"ts": round(float(ts or time.time()), 1),
                      "sport": meta.get("sport"), "market": meta.get("market"),
+                     "league": meta.get("league") or meta.get("league_ru"),
                      "grade": meta.get("grade") or "—",
                      "p": round(p, 4),
                      "odds": round((1.0 / p) if p > 0.02 else 1.0, 3),
@@ -871,7 +872,7 @@ def _grade(p: float, p_base: float, tilt: signals.Tilt, gap: float,
         return "C"
     if (1.0 / p) < MIN_ODDS - 1e-9:
         return "C"                        # кэф ниже минимального
-    floor = max(config.MIN_P_CARD, float(config.SPORT_MIN_P.get(sport, 0.0)))
+    floor = max(config.LABEL_MIN_P, float(config.SPORT_MIN_P.get(sport, 0.0)))
     if p < floor:
         return "C"                        # кэф выше 2.00 — андердог, не берём
     edge = None
@@ -880,12 +881,15 @@ def _grade(p: float, p_base: float, tilt: signals.Tilt, gap: float,
         if edge < config.MIN_EDGE:
             return "C"                    # линия конторы не даёт перевеса — не спорим
     p_ok = p >= config.GOOD_P_CARD
+    strong_p = p >= config.STRONG_P_CARD          # A — только заведомо сильные вероятности
+    weak_sport = sport in _SPORT_WEAK             # вид, который статистика забраковала
     if edge is None:
         # линии нет: без перевеса берём только заведомо сильные вероятности
-        if p_ok and tilt.ok and gap >= 0.30 and (p - p_base) >= -0.02:
+        if strong_p and tilt.ok and gap >= 0.30 and (p - p_base) >= -0.02 and not weak_sport:
             return "A"
         return "B" if p_ok else "C"
-    if p_ok and tilt.ok and gap >= 0.35 and edge >= config.STRONG_EDGE and (p - p_base) >= -0.02:
+    if (strong_p and tilt.ok and gap >= 0.35 and edge >= config.STRONG_EDGE
+            and (p - p_base) >= -0.02 and not weak_sport):
         return "A"
     if p_ok or edge >= 0.04:
         return "B"
@@ -959,7 +963,11 @@ def _selection_line(pick_meta: dict) -> list[str]:
     grade = (pick_meta or {}).get("grade")
     if not grade:
         return []
-    word = {"A": "🟢 A — берём", "B": "🟡 B — рабочий", "C": "🔴 C — пропуск"}.get(grade, grade)
+    if config.COVER_ALL:
+        word = {"A": "🟢 A — сильный", "B": "🟡 B — рабочий",
+                "C": "🟠 C — слабый (в тесте, ставка не усилена)"}.get(grade, grade)
+    else:
+        word = {"A": "🟢 A — берём", "B": "🟡 B — рабочий", "C": "🔴 C — пропуск"}.get(grade, grade)
     sig = (pick_meta or {}).get("signals") or ""
     text = f"🎚 Отбор: {word}"
     if sig:
@@ -1339,7 +1347,7 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
          _mk_meta(g, "hockey", period, gen, "goal_next5", 0.5, "гол в ближ. 5 мин", f.p_goal_next_5)),
     ]
     # вероятности хоккея сжимаем по калибровке: и выбор ставки, и кэфы — от честной p
-    hfloor = max(config.MIN_P_CARD, float(config.SPORT_MIN_P.get("hockey", 0.0)))
+    hfloor = max(config.MIN_P_CARD, float(config.SPORT_MIN_P.get("hockey", 0.0)))  # 0.36 в режиме покрытия
     shrunk = []
     for label, pp, sh, m in cands:
         ps = _shrink(max(0.0, min(0.999, float(pp))), "hockey")
@@ -1836,6 +1844,23 @@ def _shrink(p: float, sport: str) -> float:
 
 
 _AUTO_K: dict[str, float] = {}       # поправка уверенности по видам (обновляется в _bans)
+_SPORT_WEAK: set[str] = set()        # виды с доказанно минусовым ROI — выше B не поднимаем
+
+
+def _sport_quality(state: "BotState") -> dict[str, tuple[int, float]]:
+    """ROI по видам из истории (после апгрейда): (карточек, ROI %)."""
+    q = _qepoch(state)
+    agg: dict[str, list[float]] = {}
+    for r in state.stats.get("results") or []:
+        if float(r.get("ts") or 0.0) < q:
+            continue
+        a = agg.setdefault(r.get("sport") or "?", [0.0, 0.0, 0.0])
+        a[0] += 1.0
+        a[1] += 1.0
+        if r.get("won"):
+            a[2] += float(r.get("odds") or 0.0)
+    return {sp: (int(n), (ret - st) / st * 100.0 if st else 0.0)
+            for sp, (n, st, ret) in agg.items()}
 
 
 def _auto_calib(state: BotState) -> dict[str, float]:
@@ -1919,6 +1944,12 @@ def _bans(state: BotState) -> set:
     state.bans_ts = now
     _AUTO_K.clear()
     _AUTO_K.update(_auto_calib(state))
+    _SPORT_WEAK.clear()
+    for sp, (n, r) in _sport_quality(state).items():
+        if n >= config.WEAK_SPORT_MIN and r < config.WEAK_SPORT_ROI:
+            _SPORT_WEAK.add(sp)
+            log.info("вид «в проверке»: %s · %d карточек · ROI %+.0f%% — выше B не поднимаем",
+                     sp, n, r)
     return bans
 
 
@@ -1958,7 +1989,7 @@ def _final_grade(meta: dict) -> str:
         return grade
     p = float((meta or {}).get("p") or 0.0)
     sport = (meta or {}).get("sport") or "soccer"
-    floor = max(config.MIN_P_CARD, float(config.SPORT_MIN_P.get(sport, 0.0)))
+    floor = max(config.LABEL_MIN_P, float(config.SPORT_MIN_P.get(sport, 0.0)))
     if p < floor:
         return "C"
     edge = (meta or {}).get("edge")
@@ -1973,18 +2004,21 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
     meta = meta or {}
     grade = _final_grade(meta)
     meta["grade"] = grade
-    if grade == "C":
+    if not meta.get("p") or float(meta.get("p") or 0.0) <= 0.02:
+        _log_skip(key, f"нечего ставить (нет рынка в диапазоне): пропуск {what} · {key}")
+        return False
+    if not config.COVER_ALL and grade == "C":
         _log_skip(key, f"отбор C: пропуск {what} · {key} · "
                        f"{meta.get('signals') or 'нет данных'} · перевес {meta.get('edge')}")
         return False
     sport, market = meta.get("sport"), meta.get("market")
-    if (sport, market) in _bans(state):
+    if config.AUTO_BAN_ENABLED and (sport, market) in _bans(state):
         _log_skip(key, f"автобан рынка {sport}:{market} · пропуск {what} · {key}")
         return False
     edge = meta.get("edge")
     strong_a = (grade == "A" and edge is not None and float(edge) >= config.STRONG_EDGE)
     hour = _published_last_hour(state)
-    if hour >= config.MAX_CARDS_PER_HOUR and not strong_a:
+    if hour >= config.MAX_CARDS_PER_HOUR and not (strong_a or config.COVER_ALL):
         _log_skip(key, f"часовой лимит {hour}/{config.MAX_CARDS_PER_HOUR}: пропуск {what} · {key}")
         return False
     pub = _published_today(state)
