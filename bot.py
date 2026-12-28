@@ -917,14 +917,8 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
     legs = (_under_legs if under else _ladder)(mean, sd, step, config.STAKE_RUB, discrete)
     # калибровка вида спорта: сжимаем уверенность, кэф пересчитываем от честной p
     if sport in config.SPORT_SHRINK:
-        fixed = []
-        for l in legs:
-            p_sh = _shrink(float(l["p"]), sport)
-            if p_sh <= 0.02:
-                continue
-            fixed.append(dict(l, p=p_sh, odds=1.0 / p_sh))
-        legs = fixed
-    legs = [l for l in legs if l["odds"] >= MIN_ODDS - 1e-9]
+        legs = [dict(l, p=_shrink(float(l["p"]), sport)) for l in legs]
+    legs = _reodds(legs, config.STAKE_RUB)
     if not legs:
         return [], {}, "C"                  # ни один вариант не даёт нужный кэф
 
@@ -1344,11 +1338,24 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
         ("гол в ближ. 5 мин", f.p_goal_next_5, "",
          _mk_meta(g, "hockey", period, gen, "goal_next5", 0.5, "гол в ближ. 5 мин", f.p_goal_next_5)),
     ]
-    pick, p_pick, short, pick_meta = _pick(cands)
-    alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
+    # вероятности хоккея сжимаем по калибровке: и выбор ставки, и кэфы — от честной p
+    hfloor = max(config.MIN_P_CARD, float(config.SPORT_MIN_P.get("hockey", 0.0)))
+    shrunk = []
+    for label, pp, sh, m in cands:
+        ps = _shrink(max(0.0, min(0.999, float(pp))), "hockey")
+        shrunk.append((label, ps, sh, dict(m, p=ps)))
+    good = [c for c in shrunk if hfloor <= c[1] <= _P_CAP]
+    if good:
+        best = max(good, key=lambda x: x[1])
+        pick, p_pick, short, pick_meta = best[0], best[1], best[2], best[3]
+    else:
+        pick, p_pick, short, pick_meta = _pick([])      # пусто → карточка будет «ПРОПУСК»
+    alts = sorted([c for c in shrunk if c[0] != pick and c[1] >= hfloor], key=lambda x: -x[1])
 
     lines += _pick_block(pick, p_pick, short, alts)
-    legs = _ladder(_seg_mean(f, "hockey"), _total_sd(f, "hockey"), 0.5, config.STAKE_RUB)
+    legs = _ladder(_seg_mean(f, "hockey"), _total_sd(f, "hockey"), 0.5, config.STAKE_RUB, True)
+    legs = _reodds([dict(l, p=_shrink(float(l["p"]), "hockey")) for l in legs],
+                   config.STAKE_RUB)
     if pick_meta:
         pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
@@ -1805,6 +1812,21 @@ def khl_client(app: Application) -> KhlClient:
 _C_LOGGED: dict[str, float] = {}
 
 
+def _reodds(legs: list[dict], stake: int) -> list[dict]:
+    """Пересчитать кэфы, выплаты и профит от текущих вероятностей (после сжатия)."""
+    out = []
+    for l in legs:
+        p = float(l.get("p") or 0.0)
+        if p <= 0.02 or p >= 0.999:
+            continue
+        odds = 1.0 / p
+        if odds < MIN_ODDS - 1e-9:
+            continue
+        out.append(dict(l, p=p, odds=odds, stake=stake,
+                        payout=stake * odds, profit=stake * odds - stake))
+    return out
+
+
 def _shrink(p: float, sport: str) -> float:
     """Сжимаем уверенность модели по фактической калибровке вида спорта."""
     k = float(config.SPORT_SHRINK.get(sport, 1.0)) * float(_AUTO_K.get(sport, 1.0))
@@ -1992,6 +2014,8 @@ async def handle_hockey(app: Application, g: Game) -> None:
     periods = await _hockey_period_scores(app, g)
     elapsed = _period_elapsed(g, period, pm, state)
     goals_in_period = periods.get(period, (0, 0))
+    if sum(goals_in_period) > 0 and elapsed < 4.0:
+        elapsed = 4.0        # КХЛ не отдаёт часы: гол в периоде = период идёт не первую минуту
     rem = _period_remaining_secs(g)
     if rem is not None and rem <= 0:
         return  # период закончился / перерыв — карточку не публикуем, ждём следующий
@@ -2088,10 +2112,8 @@ def _tennis_text(m: sources_tennis.TennisMatch, f: TennisForecast,
                   f"{m.p1} — {m.p2}", subs)
 
     legs = _ladder(f.exp_total, f.sd_total, 1.0, config.STAKE_RUB)
-    legs = [dict(l, p=_shrink(float(l["p"]), "tennis")) for l in legs]
-    legs = [dict(l, odds=(1.0 / l["p"]), payout=(config.STAKE_RUB / l["p"]),
-                 profit=(config.STAKE_RUB / l["p"] - config.STAKE_RUB))
-            for l in legs if l["p"] > 0.02]
+    legs = _reodds([dict(l, p=_shrink(float(l["p"]), "tennis")) for l in legs],
+                   config.STAKE_RUB)
     if not legs:
         return "", {}
     main = legs[1] if len(legs) > 1 else legs[0]
