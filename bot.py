@@ -644,7 +644,8 @@ def _corners_card(g: Game, cf: dict, tilt: signals.Tilt) -> tuple[str, dict]:
     meta = _mk_meta(g, "soccer", 0, "матча (угловые)", "total_over", line,
                     f"тотал угловых больше {line:.1f}", p_sel)
     meta.update(unit="corners", grade=grade, legs=legs, stake=config.STAKE_RUB,
-                signals=(tilt.note if tilt.ok else ""), p=p_sel)
+                signals=(tilt.note if tilt.ok else ""), p=p_sel,
+                why=_why_line("soccer", tilt, minute=minute))
 
     press = cf["pressure"]
     score = f"{g.home} {g.home_score or 0} : {g.away_score or 0} {g.away}"
@@ -999,7 +1000,8 @@ def _grade(p: float, p_base: float, tilt: signals.Tilt, gap: float,
 def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
                      tilt: signals.Tilt, scored: float = 0.0,
                      meta_factory=None, mb: Optional[dict] = None,
-                     step: Optional[float] = None) -> tuple[list[dict], dict, str]:
+                     step: Optional[float] = None,
+                     why: str = "") -> tuple[list[dict], dict, str]:
     """Пересчитывает линии под сигналы и контору, ставит оценку отбора (A/B/C).
 
     Правило по кэфу: всё, что ниже MIN_ODDS (1.50), не берём — ни в главной ставке,
@@ -1048,7 +1050,8 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
     grade = _grade(p_adj, p_base, tilt, gap, mb, under, sport)
     if pick_meta:
         pick_meta = dict(pick_meta, p=p_adj, legs=legs, stake=config.STAKE_RUB,
-                         grade=grade, signals=(tilt.note if tilt.ok else ""),
+                         grade=grade, why=why,
+                         signals=(tilt.note if tilt.ok else ""),
                          tilt=round(tilt.k, 2) if tilt.ok else 1.0,
                          market=("total_under" if under else "total_over"),
                          edge=(round((-mb["edge"] if under else mb["edge"]), 3)
@@ -1180,44 +1183,188 @@ def _short_bet(text: str, limit: int = 78) -> str:
     return t
 
 
+def _fmt_line(line: float) -> str:
+    """Линия без лишних нулей: 1.5, 62.5, 62."""
+    t = f"{float(line):.1f}"
+    return t[:-2] if t.endswith(".0") else t
+
+
+def _played_minute(meta: dict) -> str:
+    """Минута матча для шапки: «28'». ESPN отдаёт остаток отрезка — пересчитываем."""
+    clock = (meta.get("clock") or "").strip()
+    if not clock:
+        return ""
+    if clock.endswith("'"):
+        return clock
+    if _clock_is_time(clock):
+        try:
+            mm, ss = clock.split(":", 1)
+            rem = int(mm) + int(ss) / 60.0
+        except ValueError:
+            return ""
+        sport = meta.get("sport") or ""
+        period = int(meta.get("period") or 1)
+        per = {"hockey": 20.0, "basketball": 12.0, "soccer": 45.0}.get(sport, 0.0)
+        if sport == "basketball" and period > 4:
+            per = 5.0                       # овертайм короче четверти
+        if per and 0.0 <= rem <= per:
+            base = (period - 1) * per
+            if sport == "basketball" and period > 4:
+                base = 48.0 + (period - 5) * 5.0
+            return f"{int(round(base + per - rem))}'"
+    return ""
+
+
+def _bet_short(meta: dict) -> str:
+    """Ставка для короткой карточки: «ТБ 1.5 шайб в 2-м периоде»."""
+    sport = meta.get("sport") or "soccer"
+    market = meta.get("market") or ""
+    line = float(meta.get("line") or 0.0)
+    period = int(meta.get("period") or 0)
+    home, away = meta.get("home") or "", meta.get("away") or ""
+    bet_text = (meta.get("bet_text") or "").lower()
+    tb = "ТМ" if market == "total_under" else "ТБ"
+
+    if (meta.get("unit") or "") == "corners":
+        return f"{tb} {_fmt_line(line)} угловых за матч"
+    if sport == "tennis":
+        return f"{tb} {_fmt_line(line)} геймов в матче"
+
+    if sport == "soccer":
+        prep = "1-м тайме" if period == 1 else "2-м тайме"
+        if market in ("total_over", "total_under"):
+            return f"{tb} {_fmt_line(line)} голов в {prep}"
+        if market == "goal_in_period":
+            return ("Ещё гол в " if "ещё" in bet_text else "Гол в ") + prep
+        if market == "btts":
+            return f"Обе забьют в {prep}"
+    elif sport == "hockey":
+        _, prep, _ = _period_forms(period, "hockey")
+        if market in ("total_over", "total_under"):
+            return f"{tb} {_fmt_line(line)} шайб в {prep}"
+        if market == "goal_in_period":
+            return ("Ещё гол в " if "ещё" in bet_text else "Гол в ") + prep
+        if market == "btts":
+            return f"Обе забьют в {prep}"
+        if market == "goal_next5":
+            return "Гол в ближ. 5 мин"
+    elif sport == "basketball":
+        _, prep, _ = _period_forms(period, "basketball")
+        if market in ("total_over", "total_under"):
+            return f"{tb} {_fmt_line(line)} очков в {prep}"
+        if market == "it_home_over":
+            return f"ИТБ {home} {_fmt_line(line)} в {prep}"
+        if market == "it_away_over":
+            return f"ИТБ {away} {_fmt_line(line)} в {prep}"
+        if market == "home_more":
+            return f"{home} больше очков в {prep}"
+        if market == "away_more":
+            return f"{away} больше очков в {prep}"
+        if market == "both_min":
+            return f"Обе наберут {_fmt_line(line)}+ в {prep}"
+    return _short_bet(meta.get("bet_text") or "ставка")
+
+
+def _why_line(sport: str, tilt: Optional[signals.Tilt] = None,
+              seg: tuple[int, int] = (0, 0), **kw) -> str:
+    """Короткое «почему берём»: темп, броски, попадания — только из живых данных.
+
+    Если данных нет — пустая строка, и блок «Почему» в карточку не попадёт.
+    """
+    parts: list[str] = []
+    ex = (tilt.extra or {}) if tilt and tilt.ok else {}
+    scored = int(seg[0] + seg[1]) if seg else 0
+
+    if sport == "hockey":
+        shots = ex.get("shots")
+        if shots:
+            parts.append(f"броски {int(shots[0])}:{int(shots[1])}")
+            tot = shots[0] + shots[1]
+            if tot >= 32:
+                parts.append("темп высокий")
+            elif tot >= 24:
+                parts.append("темп выше нормы")
+        if scored == 1:
+            parts.append("уже 1 шайба в периоде")
+        elif scored >= 2:
+            parts.append(f"уже {scored} шайбы в периоде")
+        elif tilt and tilt.ok and tilt.k >= 1.12:
+            parts.append("давление растёт")
+
+    elif sport == "basketball":
+        ppq = kw.get("ppq")
+        if ppq:
+            parts.append(f"темп {ppq:.0f} за четверть")
+        fg = ex.get("fg")
+        if fg:
+            parts.append(f"попадания {fg[0]:.0f}%/{fg[1]:.0f}%")
+        fouls = ex.get("fouls")
+        if fouls:
+            parts.append(f"фолы {fouls[0]:.0f}:{fouls[1]:.0f}")
+
+    elif sport == "soccer":
+        corners = ex.get("corners")
+        minute = float(ex.get("minute") or kw.get("minute") or 0)
+        if corners:
+            tot = corners[0] + corners[1]
+            parts.append(f"угловые {int(corners[0])}:{int(corners[1])}")
+            if minute:
+                parts.append(f"темп {tot / minute * 90:.0f} за матч")
+        press = ex.get("pressure")
+        if press is not None and getattr(press, "ok", False):
+            parts.append(f"давление {press.home * 100:.0f}/{100 - press.home * 100:.0f}")
+        if scored == 1:
+            parts.append("уже 1 гол в тайме")
+        elif scored >= 2:
+            parts.append(f"уже {scored} гола в тайме")
+
+    elif sport == "tennis":
+        gs = kw.get("games_so_far")
+        if gs:
+            parts.append(f"геймов уже {gs}")
+        er = kw.get("exp_remaining")
+        if er:
+            parts.append(f"ждём ещё ~{er:.0f}")
+
+    return ", ".join(parts[:3])
+
+
 def _short_text(meta: dict) -> str:
-    """Короткая карточка для подписчиков: 5–6 строк, только суть.
+    """Короткая карточка для подписчиков: ставка + «почему» + кэф.
 
     Полная версия с расчётами уходит в личку владельцу бота: в канале простыни
-    пугают людей, поэтому там счёт, ставка, кэф и выплата.
+    пугают людей, поэтому там только суть и объяснение, почему берём именно это.
     """
     if not meta:
         return ""
     sport = meta.get("unit") or meta.get("sport") or "soccer"
     icon = {"basketball": "🏀", "hockey": "🏒", "soccer": "⚽",
             "corners": "🚩", "tennis": "🎾"}.get(sport, "🎯")
-    league = (meta.get("league_ru") or "").strip()
-    seg = (meta.get("segment") or "").strip()
-    clock = (meta.get("clock") or "").strip()
-    when = " · ".join(x for x in (seg, clock if _clock_is_time(clock) else "") if x)
-    head = f"{icon} *{league}*" + (f" · {when}" if when else "")
     home, away = meta.get("home") or "", meta.get("away") or ""
     h, a = meta.get("h"), meta.get("a")
-    score = f"{h} : {a}" if h is not None and a is not None else "—"
-    bet = _short_bet(meta.get("bet_text") or "ставка")
+    score = f" {h} : {a}" if h is not None and a is not None else ""
+    teams = f"{home}{score} {away}" if score else f"{home} — {away}"
+    seg = (meta.get("segment") or "").strip()
+    minute = _played_minute(meta)
+    when = seg + (f", {minute}" if minute else "")
+    head = f"{icon} {teams}" + (f" | {when}" if when else "")
+    bet = _bet_short(meta)
     p = float(meta.get("p") or 0.0)
     odds = (1.0 / p) if p > 0.02 else 0.0
-    stake = float(meta.get("stake") or config.STAKE_RUB)
-    payout = stake * odds if odds else 0.0
-    gmark = {"A": "🟢 A · сильная", "B": "🟡 B · рабочая",
-             "C": "🟠 C · наблюдение"}.get(meta.get("grade") or "", "")
+    gmark = {"A": "🟢 высокая", "B": "🟡 средняя",
+             "C": "🟠 низкая"}.get(meta.get("grade") or "", "")
     money = ""
     if odds:
-        money = (f"кф {odds:.2f} · {p * 100:.0f}% · {stake:,.0f} ₽ → {payout:,.0f} ₽"
-                 ).replace(",", " ")
-    lines = [head, f"*{home} {score} {away}*".replace("  ", " ").strip()]
-    if meta.get("seg_h") is not None:
-        lines.append(f"счёт отрезка: {meta['seg_h']} : {meta['seg_a']}")
-    lines += ["━━━━━━━━━━━━━━━", f"🎯 {bet}"]
+        money = f"кф ~{odds:.2f} | 🎲 {p * 100:.0f}%"
+        if gmark:
+            money += f" | {gmark}"
+    lines = [head, "", f"🎯 БЕРЁМ: {bet}"]
     if money:
-        lines.append(f"💰 {money}")
-    if gmark:
-        lines.append(gmark)
+        lines += ["", f"💰 {money}"]
+    why = (meta.get("why") or "").strip()
+    if why:
+        lines += ["", f"Почему: {why}."]
+    lines += ["", "📊 Детали модели — в боте 👇"]
     return "\n".join(lines)
 
 
@@ -1553,7 +1700,8 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
     legs = _reodds([dict(l, p=_shrink(float(l["p"]), "hockey")) for l in legs],
                    config.STAKE_RUB)
     if pick_meta:
-        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB,
+                         why=_why_line("hockey", tilt, gp))
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
                            under=((pick_meta or {}).get("market") == "total_under"))
     items = []
@@ -1575,7 +1723,10 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
 
 
 def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
-                             goals_in_period: tuple[int, int]) -> str:
+                             goals_in_period: tuple[int, int],
+                             tilt: signals.Tilt = None, mb: Optional[dict] = None,
+                             periods: Optional[dict] = None) -> str:
+    periods = periods or {}
     na, prep, gen = _period_forms(period, "hockey")
     r = max(0.0, f.exp_remaining)
     p_any = 1 - math.exp(-r)
@@ -1601,6 +1752,7 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
     legs, pick_meta, grade = _apply_selection(
         f, "hockey", legs, pick_meta, tilt, float(sum(periods.get(period, (0, 0)))),
         mb=mb, step=0.5,
+        why=_why_line("hockey", tilt, goals_in_period),
         meta_factory=lambda line, p, market="total_over": _mk_meta(
             g, "hockey", period, gen, market, line,
             f"тотал {gen} {'меньше' if market == 'total_under' else 'больше'} {line:.1f}", p))
@@ -1684,8 +1836,12 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
 
     legs = _ladder(_seg_mean(f, "basketball"), _total_sd(f, "basketball"), 1.0, config.STAKE_RUB)
     ps_now = (g.ref.get("period_scores") or {}).get(period) or (0, 0)
+    total_pts = (g.home_score or 0) + (g.away_score or 0)
+    played_q = (period - 1) + max(0.0, 1.0 - (f.remaining_min or 12.0) / 12.0)
+    ppq = total_pts / played_q if played_q >= 0.5 else 0.0
     legs, pick_meta, grade = _apply_selection(
         f, "basketball", legs, pick_meta, tilt, float(sum(ps_now)), mb=mb, step=1.0,
+        why=_why_line("basketball", tilt, ppq=ppq),
         meta_factory=lambda line, p, market="total_over": _mk_meta(
             g, "basketball", period, gen, market, line,
             f"тотал {gen} {'меньше' if market == 'total_under' else 'больше'} {line:.1f}"
@@ -1768,6 +1924,7 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float,
     scored_half = float(getattr(f, "scored", 0) or 0)
     legs, pick_meta, grade = _apply_selection(
         f, "soccer", legs, pick_meta, tilt, scored_half, mb=mb, step=0.5,
+        why=_why_line("soccer", tilt, (int(scored_half), 0), minute=elapsed),
         meta_factory=lambda line, p, market="total_over": _mk_meta(
             g, "soccer", half, hl, market, line,
             f"тотал {half}-го тайма {'меньше' if market == 'total_under' else 'больше'} {line:.1f}",
@@ -1815,7 +1972,8 @@ def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
     lines += _pick_block(pick, p_pick, short, alts)
     legs = _ladder(_seg_mean(f, "soccer"), _total_sd(f, "soccer"), 0.5, config.STAKE_RUB)
     if pick_meta:
-        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+        pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB,
+                         why=_why_line("soccer", None, (int(f.scored or 0), 0)))
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
                            under=((pick_meta or {}).get("market") == "total_under"))
     lines += _calc_block([
@@ -2286,7 +2444,11 @@ async def handle_hockey(app: Application, g: Game) -> None:
         return                      # только что писали по этому матчу — не спамим
     f = _hockey_forecast(app, g, period, elapsed, periods)
     if f:
-        text, meta = _hockey_period_goal_text(g, f, period, goals_in_period)
+        ctx = await _match_ctx(app, g)
+        tilt = await _tilt_for(app, g, ctx)
+        mb = _market_bias(g, f, "hockey", ctx, 1.0 / 3.0)
+        text, meta = _hockey_period_goal_text(g, f, period, goals_in_period,
+                                             tilt, mb, periods)
         gkey = f"{g.id}:p{period}:g{sum(goals_in_period)}"
         if _gate(app, gkey, meta, "хоккея (после шайбы)"):
             state.mark(gkey)
@@ -2361,6 +2523,8 @@ def _tennis_text(m: sources_tennis.TennisMatch, f: TennisForecast,
             "p": float(main["p"]), "legs": legs, "stake": config.STAKE_RUB,
             "home": m.p1, "away": m.p2, "h": a, "a": b, "clock": "",
             "league_ru": f"{m.tour} · {m.tournament}", "segment": f"{m.set_no}-й сет",
+            "why": _why_line("tennis", None, games_so_far=f.games_so_far,
+                             exp_remaining=f.exp_remaining),
             "grade": ("B" if float(main["p"]) >= config.GOOD_P_CARD else "C")}
 
     lines += _pick_block(label, main["p"], f"ТБ {main['line']:.1f} геймов", [])
@@ -2829,6 +2993,23 @@ async def post_summary(app: Application, manual: bool = False) -> None:
         return
 
 
+async def post_day_summary(app: Application) -> None:
+    """Вечерние «ИТОГИ ДНЯ» в канал: зашло/мимо и разрез по видам спорта."""
+    state: BotState = app.bot_data["state"]
+    text = settler.day_summary_text(state.stats, epoch=_epoch(state),
+                                    qepoch=_qepoch(state))
+    if config.CHANNEL:
+        try:
+            await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
+            state.stats["last_day_summary"] = settler.day_key()
+            _save_json(config.DATA_DIR / "stats.json", state.stats)
+            log.info("итоги дня отправлены в канал")
+            _note("итоги дня: отправлены")
+        except TelegramError as e:
+            log.warning("итоги дня в канал: %s", e)
+            _note(f"итоги дня: ОШИБКА {e}")
+
+
 async def post_fixtures(app: Application) -> None:
     """Утренний пост «что играют сегодня» в канал."""
     state: BotState = app.bot_data["state"]
@@ -2868,9 +3049,14 @@ async def _catchup_daily(app: Application) -> None:
     except ValueError:
         return
     _note(f"catch-up: now={now:%H:%M} sum={sum_at:%H:%M} last={state.stats.get('last_summary')} ch={bool(config.CHANNEL)}")
+    eve_at = now.replace(hour=config.EVENING_HOUR, minute=config.EVENING_MINUTE,
+                         second=0, microsecond=0)
     if now >= sum_at and state.stats.get("last_summary") != today:
         log.info("доотправляю сводку за %s", today)
         await post_summary(app)
+    if now >= eve_at and state.stats.get("last_day_summary") != today:
+        log.info("доотправляю итоги дня за %s", today)
+        await post_day_summary(app)
     if now >= fix_at and state.stats.get("last_fixtures") != today:
         log.info("доотправляю расписание за %s", today)
         await post_fixtures(app)
@@ -2950,6 +3136,11 @@ async def _post_init(app: Application) -> None:
             lambda ctx: post_fixtures(ctx.application),
             time=datetime.time(hour=config.SUMMARY_HOUR, minute=min(59, config.SUMMARY_MINUTE + 5), tzinfo=tz),
             name="fixtures",
+        )
+        app.job_queue.run_daily(
+            lambda ctx: post_day_summary(ctx.application),
+            time=datetime.time(hour=config.EVENING_HOUR, minute=config.EVENING_MINUTE, tzinfo=tz),
+            name="day_summary",
         )
         log.info("сводка дня: %02d:%02d %s", config.SUMMARY_HOUR, config.SUMMARY_MINUTE, config.SUMMARY_TZ)
         _note("post_init: планировщик ok")

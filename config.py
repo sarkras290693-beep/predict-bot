@@ -232,6 +232,8 @@ STAKE_RUB = int(os.environ.get("STAKE_RUB", "1500"))   # «эталонная» 
 
 SUMMARY_HOUR = int(os.environ.get("SUMMARY_HOUR", "10"))
 SUMMARY_MINUTE = int(os.environ.get("SUMMARY_MINUTE", "0"))
+EVENING_HOUR = int(os.environ.get("EVENING_HOUR", "23"))      # «ИТОГИ ДНЯ» в канал
+EVENING_MINUTE = int(os.environ.get("EVENING_MINUTE", "0"))
 SUMMARY_TZ = os.environ.get("SUMMARY_TZ", "Europe/Moscow")
 
 SCAN_INTERVAL = 60          # секунд между опросами источников (много лиг)

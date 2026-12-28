@@ -294,6 +294,45 @@ SPORT_RU = {"basketball": "🏀 баскетбол", "hockey": "🏒 хокке�
              "tennis": "🎾 теннис"}
 
 
+SPORT_RU_CAP = {"basketball": "🏀 Баскетбол", "hockey": "🏒 Хоккей",
+                "soccer": "⚽ Футбол", "tennis": "🎾 Теннис"}
+
+
+def day_summary_text(days: dict, epoch: float = 0.0, qepoch: float = 0.0) -> str:
+    """«ИТОГИ ДНЯ» для канала: зашло/мимо, проходимость, разрез по видам."""
+    days = days or {}
+    if "days" in days and isinstance(days.get("days"), dict):
+        epoch = float(days.get("epoch") or epoch or 0.0)
+        days = days["days"]
+    if epoch:
+        epoch_day = day_key(epoch)
+        days = {k: v for k, v in days.items() if k >= epoch_day}
+    today = day_key()
+    day = days.get(today) or empty_day()
+    dd, mm = today[8:10], today[5:7]
+    lines = [f"📊 *ИТОГИ ДНЯ — {dd}.{mm}*", ""]
+    if not day.get("cards"):
+        lines.append("😴 Сегодня прогнозов не было.")
+    else:
+        n = day["won"] + day["lost"]
+        lines.append(f"✅ Зашло: *{day['won']}*")
+        lines.append(f"❌ Не зашло: *{day['lost']}*")
+        lines.append(f"🎯 Проход по модели: *{day['won']}/{n} ({winrate(day):.0f}%)*")
+        by = day.get("by_sport") or {}
+        parts = []
+        for key in ("soccer", "basketball", "hockey", "tennis"):
+            sp = by.get(key)
+            if sp and sp.get("cards"):
+                parts.append(f"{SPORT_RU_CAP.get(key, key)}: {sp['won']}/{sp['cards']}")
+        for key, sp in by.items():
+            if key not in SPORT_RU_CAP and sp.get("cards"):
+                parts.append(f"{key}: {sp['won']}/{sp['cards']}")
+        if parts:
+            lines += ["", "По видам:"] + parts
+    lines += ["", "Завтра продолжим. 18+ Играй ответственно."]
+    return "\n".join(lines)
+
+
 def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ", epoch: float = 0.0,
                  qepoch: float = 0.0) -> str:
     """Пост-сводка для канала: цифры за сутки и за всё время.
