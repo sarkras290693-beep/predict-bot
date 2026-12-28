@@ -42,8 +42,13 @@ def restore() -> None:
     if LOCAL_ONLY:
         return
     git("fetch", "--depth=1", "origin", branch())
-    if not (ROOT / "data" / "sent.json").exists():
+    # Всегда берём свежее состояние из репозитория: иначе после перезапуска
+    # бот видел «устаревшие» отметки и повторял уже опубликованные прогнозы.
+    r = git("checkout", f"origin/{branch()}", "--", "data")
+    if r.returncode != 0:
         git("checkout", "--", "data")
+    else:
+        print("[state] состояние подтянуто из репозитория", flush=True)
 
 
 def save() -> bool:
