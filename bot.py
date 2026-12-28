@@ -293,18 +293,25 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
             log.warning("MAX: %s", e)
 
     # 3) Полная версия — в личку владельцу. Идёт ВСЕГДА, даже когда включён
-    #    режим «только канал»: подписчики видят короткую карточку, а хозяин
-    #    бота — полную с расчётом. Остальным личные рассылки режет CHANNEL_ONLY.
-    for chat_id in list(state.subscribers):
-        if config.CHANNEL_ONLY and chat_id not in state.subscribers:
+    #    режим «только канал»: в канале короткая карточка, у хозяина бота —
+    #    полная с расчётом. Остальным личные рассылки режет CHANNEL_ONLY.
+    owner = int(getattr(config, "OWNER_CHAT_ID", 0) or 0)
+    targets = ([owner] if owner else []) + [c for c in state.subscribers if c != owner]
+    for chat_id in targets:
+        if config.CHANNEL_ONLY and chat_id != owner:
             continue
         try:
             msg = await app.bot.send_message(chat_id, text, parse_mode="Markdown")
             if msg is not None:
                 entries.append((msg.chat_id, msg.message_id, text, False))
         except Forbidden:
-            state.subscribers.discard(chat_id)
-            state.save_subs()
+            if chat_id == owner:
+                # владельца не выкидываем: он мог просто не нажать /start
+                log.warning("личка владельца %s недоступна — напиши боту /start", chat_id)
+                _note(f"личка владельца {chat_id} недоступна: нужен /start")
+            else:
+                state.subscribers.discard(chat_id)
+                state.save_subs()
         except TelegramError as e:
             log.warning("send %s: %s", chat_id, e)
 

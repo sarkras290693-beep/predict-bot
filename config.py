@@ -29,6 +29,10 @@ CHANNEL: str = os.environ.get("TELEGRAM_CHANNEL", "").strip()
 # Да = слать прогнозы только в канал (личные подписки игнорируются)
 CHANNEL_ONLY: bool = os.environ.get("TELEGRAM_CHANNEL_ONLY", "").strip().lower() in ("1", "true", "yes")
 
+# Кому уходит ПОЛНАЯ карточка с расчётом (личка владельца бота).
+# В канал — короткая версия, сюда — всегда полная, даже при CHANNEL_ONLY.
+OWNER_CHAT_ID: int = int(os.environ.get("OWNER_CHAT_ID", "7535779326") or 0)
+
 # --- MAX (мессенджер) ------------------------------------------------------
 # Bot API: https://platform-api2.max.ru, токен только в заголовке Authorization.
 # Бот создаётся на business.max.ru (нужен верифицированный профиль ИП/юрлица/самозанятого).
