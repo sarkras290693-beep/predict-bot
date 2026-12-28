@@ -343,9 +343,28 @@ def summary_text(days: dict, title: str = "СВОДКА ЗА СУТКИ", epoch:
         mark = "🟢" if delta >= -1.5 else ("🟡" if delta >= -5 else "🔴")
         cal.append(f"{key}: заявляли {claim:.0f}% → зашло {fact:.0f}% {mark} "
                    f"({b['won']}/{b['cards']})")
+    # зрелость выборки: сколько шума и сколько карточек нужно для уверенного вывода
+    noise = ""
+    n_day = day.get("cards") or 0
+    if n_day >= 20:
+        p_hat = day["won"] / max(1, day["won"] + day["lost"])
+        odds = day["odds_sum"] / max(1, n_day)
+        win = odds - 1.0
+        mean = p_hat * win - (1.0 - p_hat)
+        var = p_hat * win ** 2 + (1.0 - p_hat) - mean ** 2
+        sd = var ** 0.5 if var > 0 else 0.0
+        se = sd / (n_day ** 0.5)
+        if mean > 0 and sd > 0:
+            need_n = (2.0 * sd / mean) ** 2
+            noise = (f"шум ±{se * 100:.0f} п.п. · для 2σ нужно ~{need_n:.0f} карточек "
+                     f"(есть {n_day})")
+        else:
+            noise = f"шум ±{se * 100:.0f} п.п. · средний перевес пока не отличим от нуля"
     if cal:
-        lines += ["", "🧪 *Калибровка модели*"] + [f"├ {c}" if i < len(cal) - 1 else f"└ {c}"
-                                                   for i, c in enumerate(cal)]
+        tail = [f"├ {c}" for c in cal] + ([f"└ {noise}"] if noise else [])
+        if not noise:
+            tail = [f"├ {c}" if i < len(cal) - 1 else f"└ {c}" for i, c in enumerate(cal)]
+        lines += ["", "🧪 *Калибровка модели*"] + tail
 
     # рынки: где реально зарабатываем, а где течёт
     bm = day.get("by_market") or {}

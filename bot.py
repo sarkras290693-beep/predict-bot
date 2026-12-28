@@ -539,7 +539,7 @@ def _corners_card(g: Game, cf: dict, tilt: signals.Tilt) -> tuple[str, dict]:
         legs.append({"key": name, "name": name, "line": ln, "p": pp, "odds": odds,
                      "payout": (config.STAKE_RUB * odds) if odds else 0.0,
                      "stake": config.STAKE_RUB})
-    grade = _grade(p_sel, p_sel, tilt, 0.35, None)
+    grade = _grade(p_sel, p_sel, tilt, 0.35, None, sport="corners")
     if len(legs) < 2:
         grade = "C"                 # без ступеней линии карточка не нужна
     meta = _mk_meta(g, "soccer", 0, "матча (угловые)", "total_over", line,
@@ -865,13 +865,14 @@ async def _tilt_for(app: Application, g: Game, ctx: Optional[dict] = None) -> si
 
 
 def _grade(p: float, p_base: float, tilt: signals.Tilt, gap: float,
-           mb: Optional[dict] = None, under: bool = False) -> str:
+           mb: Optional[dict] = None, under: bool = False, sport: str = "soccer") -> str:
     """A — сигналы и модель согласны и есть перевес против конторы; C — не берём."""
     if p <= 0.02:
         return "C"
     if (1.0 / p) < MIN_ODDS - 1e-9:
         return "C"                        # кэф ниже минимального
-    if p < config.MIN_P_CARD:
+    floor = max(config.MIN_P_CARD, float(config.SPORT_MIN_P.get(sport, 0.0)))
+    if p < floor:
         return "C"                        # кэф выше 2.00 — андердог, не берём
     edge = None
     if mb is not None and mb.get("edge") is not None:
@@ -946,7 +947,7 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
     p_adj = _shrink(p_adj, sport)
     p_base = _shrink(p_base, sport)
     gap = ((line - mean) if under else (mean - line)) / sd if sd > 0 else 0.0
-    grade = _grade(p_adj, p_base, tilt, gap, mb, under)
+    grade = _grade(p_adj, p_base, tilt, gap, mb, under, sport)
     if pick_meta:
         pick_meta = dict(pick_meta, p=p_adj, legs=legs, stake=config.STAKE_RUB,
                          grade=grade, signals=(tilt.note if tilt.ok else ""),
@@ -1806,10 +1807,54 @@ _C_LOGGED: dict[str, float] = {}
 
 def _shrink(p: float, sport: str) -> float:
     """Сжимаем уверенность модели по фактической калибровке вида спорта."""
-    k = float(config.SPORT_SHRINK.get(sport, 1.0))
+    k = float(config.SPORT_SHRINK.get(sport, 1.0)) * float(_AUTO_K.get(sport, 1.0))
     if k >= 0.999:
         return p
     return max(0.0, min(1.0, 0.5 + (p - 0.5) * k))
+
+
+_AUTO_K: dict[str, float] = {}       # поправка уверенности по видам (обновляется в _bans)
+
+
+def _auto_calib(state: BotState) -> dict[str, float]:
+    """Насколько модель завышает вероятность — по факту, с байесовским сглаживанием.
+
+    Считаем только карточки после апгрейда. Если по виду заявляли p, а заходит
+    сильно реже, множитель уверенности уходит ниже 1 — и все будущие вероятности
+    этого вида автоматически сжимаются. Маленькая выборка почти не влияет:
+    к ней подмешиваются AUTO_CALIB_PRIOR «нейтральных» карточек.
+    """
+    q = _qepoch(state)
+    claim: dict[str, list[float]] = {}
+    for r in state.stats.get("results") or []:
+        if float(r.get("ts") or 0.0) < q:
+            continue
+        p = float(r.get("p") or 0.0)
+        if p <= 0.0:
+            continue
+        a = claim.setdefault(r.get("sport") or "?", [0.0, 0.0])
+        a[0] += 1.0
+        a[1] += 1.0 if r.get("won") else 0.0
+    out: dict[str, float] = {}
+    lo, hi = config.AUTO_CALIB_CLIP
+    prior = float(config.AUTO_CALIB_PRIOR)
+    for sport, (n, won) in claim.items():
+        if n < config.AUTO_CALIB_MIN:
+            continue
+        fact = won / n
+        # сколько «должны были» заходить: средняя заявленная вероятность вида
+        ps = [float(r.get("p") or 0.0) for r in (state.stats.get("results") or [])
+              if float(r.get("ts") or 0.0) >= q and (r.get("sport") or "?") == sport]
+        avg_p = sum(ps) / len(ps) if ps else 0.55
+        if avg_p <= 0.5:
+            continue
+        k_raw = (fact - 0.5) / (avg_p - 0.5)
+        k = (n * k_raw + prior * 1.0) / (n + prior)      # сглаживание к 1.0
+        out[sport] = max(lo, min(hi, k))
+        if abs(k - 1.0) >= 0.03:
+            log.info("авто-калибровка %s: заявляли %.0f%% → заходит %.0f%% (n=%d) → множитель %.2f",
+                     sport, avg_p * 100, fact * 100, int(n), k)
+    return out
 
 
 def _qepoch(state: BotState) -> float:
@@ -1850,6 +1895,8 @@ def _bans(state: BotState) -> set:
                      (ret - st) / st * 100.0)
     state.bans = bans
     state.bans_ts = now
+    _AUTO_K.clear()
+    _AUTO_K.update(_auto_calib(state))
     return bans
 
 
@@ -1874,7 +1921,9 @@ def _final_grade(meta: dict) -> str:
     if grade in ("A", "B", "C"):
         return grade
     p = float((meta or {}).get("p") or 0.0)
-    if p < config.MIN_P_CARD:
+    sport = (meta or {}).get("sport") or "soccer"
+    floor = max(config.MIN_P_CARD, float(config.SPORT_MIN_P.get(sport, 0.0)))
+    if p < floor:
         return "C"
     edge = (meta or {}).get("edge")
     if edge is not None and float(edge) < config.MIN_EDGE:
