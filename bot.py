@@ -1360,6 +1360,9 @@ def _short_text(meta: dict) -> str:
     why = _why_line(meta)
     if why:
         lines.append(f"Почему: {why}")
+    note = (meta.get("review_note") or "").strip()
+    if note:
+        lines.append(f"⚠️ {note}")
     return "\n".join(lines)
 
 
@@ -2314,9 +2317,18 @@ def _bump_published(state: BotState) -> None:
     _save_json(config.DATA_DIR / "stats.json", state.stats)
 
 
+def _cap_grade(meta: dict, grade: str) -> str:
+    """Потолок оценки по виду: вид «в проверке» не получает A."""
+    sport = (meta or {}).get("sport") or ""
+    cap = (getattr(config, "SPORT_GRADE_CAP", {}) or {}).get(sport)
+    if cap == "B" and grade == "A":
+        return "B"
+    return grade
+
+
 def _final_grade(meta: dict) -> str:
     """Оценка карточки: считаем сами, если построитель её не поставил."""
-    grade = (meta or {}).get("grade")
+    grade = _cap_grade(meta, (meta or {}).get("grade") or "")
     if grade in ("A", "B", "C"):
         return grade
     p = float((meta or {}).get("p") or 0.0)
@@ -2336,6 +2348,17 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
     meta = meta or {}
     grade = _final_grade(meta)
     meta["grade"] = grade
+    sport = meta.get("sport") or ""
+    cap = (getattr(config, "SPORT_GRADE_CAP", {}) or {}).get(sport)
+    if cap == "B":
+        q = _sport_quality(state).get(sport)
+        if q and q[0] >= 20:
+            ru = {"soccer": "футбол", "basketball": "баскетбол",
+                  "hockey": "хоккей", "tennis": "теннис"}.get(sport, sport)
+            roi = f"{q[1]:+.0f}".replace("-", "−")
+            card_word = "карточке" if q[0] % 10 == 1 and q[0] % 100 != 11 else "карточках"
+            meta["review_note"] = (f"{ru} в проверке · ROI {roi}% "
+                                   f"на {q[0]} {card_word} — берём осторожно")
     if not meta.get("p") or float(meta.get("p") or 0.0) <= 0.02:
         _log_skip(key, f"нечего ставить (нет рынка в диапазоне): пропуск {what} · {key}")
         return False

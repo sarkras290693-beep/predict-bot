@@ -191,6 +191,11 @@ LABEL_MIN_P = 0.50       # с этой вероятности ставим ме�
 GOOD_P_CARD = 0.55       # «рабочая» вероятность: отсюда карточка считается сильной
 STRONG_P_CARD = 0.60     # A — только с этой вероятности (тест показал: A 60% против B 44%)
 # Вид, у которого по факту минус, выше B не поднимаем (проверка на живых данных).
+# Потолок оценки по виду: вид с систематическим завышением вероятности не
+# получает A, даже если конкретная карточка выглядит сильной.
+# футбол: заявляли ~53%, заходит 42% (99 карточек, ROI −19%) — выше B не поднимаем.
+SPORT_GRADE_CAP = {"soccer": "B"}
+
 WEAK_SPORT_MIN = 60      # с какого числа карточек вида включается проверка
 WEAK_SPORT_ROI = -10.0   # ROI в процентах, ниже которого вид уходит «в проверку»
 MIN_EDGE = 0.02          # минимальный перевес против линии конторы
@@ -232,8 +237,6 @@ STAKE_RUB = int(os.environ.get("STAKE_RUB", "1500"))   # «эталонная» 
 
 SUMMARY_HOUR = int(os.environ.get("SUMMARY_HOUR", "10"))
 SUMMARY_MINUTE = int(os.environ.get("SUMMARY_MINUTE", "0"))
-EVENING_HOUR = int(os.environ.get("EVENING_HOUR", "23"))      # «ИТОГИ ДНЯ» в канал
-EVENING_MINUTE = int(os.environ.get("EVENING_MINUTE", "0"))
 SUMMARY_TZ = os.environ.get("SUMMARY_TZ", "Europe/Moscow")
 
 SCAN_INTERVAL = 60          # секунд между опросами источников (много лиг)
