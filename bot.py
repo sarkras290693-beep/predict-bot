@@ -99,7 +99,11 @@ class BotState:
             config.DATA_DIR / "periods.json", {}
         )
         self.periods_total: dict[str, tuple[int, int]] = {}   # под какой общий счёт кэш
-        self.period_seen: dict[str, tuple[int, float]] = {}   # (период, время 1-го наблюдения)
+        # когда впервые увидели отрезок: "game:period" -> unixtime (переживает перезапуск)
+        self.period_seen: dict[str, float] = _load_json(config.DATA_DIR / "period_seen.json", {})
+        if self.period_seen:
+            cut = time.time() - 2 * 86400
+            self.period_seen = {k: v for k, v in self.period_seen.items() if float(v) > cut}
         self.goals_seen: dict[tuple[str, int], tuple[int, int]] = {}  # (голы в периоде)
         self.prev_score: dict[str, tuple[int, int]] = {}
         self.lock = asyncio.Lock()
@@ -186,6 +190,17 @@ class BotState:
         self.sent[key] = now
         _save_json(config.DATA_DIR / "sent.json", self.sent)
         return True
+
+    def mark_period_start(self, gid: str, period: int) -> float:
+        """Время первого наблюдения отрезка. Пишется на диск, чтобы после
+        перезапуска «сколько уже идёт период» не обнулялось."""
+        key = f"{gid}:{int(period)}"
+        start = self.period_seen.get(key)
+        if start is None:
+            start = time.time()
+            self.period_seen[key] = start
+            _save_json(config.DATA_DIR / "period_seen.json", self.period_seen)
+        return float(start)
 
     def save_subs(self) -> None:
         _save_json(config.DATA_DIR / "subscribers.json", sorted(self.subscribers))
@@ -1817,12 +1832,8 @@ def _period_elapsed(g: Game, period: int, period_minutes: float, state: BotState
     rem = _period_remaining_secs(g)
     if rem is not None and 0 <= rem <= period_minutes * 60 + 60:
         return max(0.0, min(period_minutes, period_minutes - rem / 60.0))
-    now = time.time()
-    seen = state.period_seen.get(g.id)
-    if not seen or seen[0] != period:
-        state.period_seen[g.id] = (period, now)
-        return 0.0
-    return min(period_minutes, max(0.0, (now - seen[1]) / 60.0))
+    start = state.mark_period_start(g.id, period)
+    return min(period_minutes, max(0.0, (time.time() - start) / 60.0))
 
 
 async def _hockey_period_scores(app: Application, g: Game) -> dict[int, tuple[int, int]]:
@@ -2201,8 +2212,10 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
     if MIN_GRADE in ("A", "B") and not _gate(app, key, meta, what):
         return False
     state.mark(key)
-    await broadcast(app, text, meta)
+    refs = await broadcast(app, text, meta)
     _bump_published(state)
+    _note(f"карточка {what} · {key} · постов {len(refs)} · "
+          f"{(meta or {}).get('bet_text','')}")
     return True
 
 
