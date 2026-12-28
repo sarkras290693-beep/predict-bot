@@ -246,12 +246,12 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
         except Exception as e:
             log.warning("MAX: %s", e)
 
-    # 3) Личные подписчики — полная версия (её видит владелец бота)
-    if config.CHANNEL_ONLY:
-        if meta and entries:
-            state.add_card(_card_key(meta), meta, entries)
-        return [e[:2] for e in entries]
+    # 3) Полная версия — в личку владельцу. Идёт ВСЕГДА, даже когда включён
+    #    режим «только канал»: подписчики видят короткую карточку, а хозяин
+    #    бота — полную с расчётом. Остальным личные рассылки режет CHANNEL_ONLY.
     for chat_id in list(state.subscribers):
+        if config.CHANNEL_ONLY and chat_id not in state.subscribers:
+            continue
         try:
             msg = await app.bot.send_message(chat_id, text, parse_mode="Markdown")
             if msg is not None:
