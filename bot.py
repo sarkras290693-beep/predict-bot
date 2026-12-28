@@ -272,6 +272,13 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
     # 0) По этой ставке пост уже есть — обновляем его, а не плодим дубль
     if meta:
         existing = state.cards.get(_card_key(meta))
+        if not (existing and existing.get("refs")):
+            sig = _sig(meta)
+            if sig:                     # тот же матч, отрезок и рынок под другим id
+                for cand in state.cards.values():
+                    if cand.get("refs") and _sig(cand.get("meta") or {}) == sig:
+                        existing = cand
+                        break
         if existing and existing.get("refs"):
             n = await _refresh_card(app, existing, text, short)
             if n:
@@ -435,6 +442,20 @@ def _cut(text: str, limit: int = 3900) -> str:
     cut = text[:limit]
     i = cut.rfind("\n")
     return cut[:i] if i > 0 else cut
+
+
+def _sig(meta: dict) -> str:
+    """Подпись ставки без id игры: команды + отрезок + рынок + линия.
+
+    Нужна, потому что один и тот же матч может прийти из источника с другим
+    внутренним id — тогда ключ карточки другой, и бот постил прогноз дважды.
+    """
+    meta = meta or {}
+    home = (meta.get("home") or "").strip().lower()
+    away = (meta.get("away") or "").strip().lower()
+    if not home or not away:
+        return ""
+    return f"{home}|{away}|p{meta.get('period')}|{meta.get('market')}|{meta.get('line')}"
 
 
 def _card_key(meta: dict) -> str:
