@@ -163,10 +163,15 @@ def result_line(meta: dict, h: int, a: int, won: bool) -> str:
 
     legs = meta.get("legs") or []
     if not legs:
-        if won:
-            money = f"💵 кф {odds:.2f} → *+{odds - 1:.2f} ед.*" if odds else "💵 ставка зашла"
+        stake = float(meta.get("stake") or 1500.0)
+        if won and odds:
+            money = f"💵 кф {odds:.2f} → *+{_rub(stake * (odds - 1.0)).lstrip('+')}*"
+        elif won:
+            money = "💵 ставка зашла"
+        elif odds:
+            money = f"💵 кф {odds:.2f} → *−{_rub(stake).lstrip('+')}*"
         else:
-            money = f"💵 кф {odds:.2f} → *−1.00 ед.*" if odds else "💵 ставка не зашла"
+            money = "💵 ставка не зашла"
         title = "ИТОГ МАТЧА" if plabel in ("матча", "матч") else f"ИТОГ · {plabel}"
         return "\n".join([SEP2, f"🏁 *{title}*: {detail}", mark, money])
 

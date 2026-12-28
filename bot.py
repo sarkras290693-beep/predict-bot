@@ -129,8 +129,14 @@ class BotState:
             for chat_id, message_id in cur.get("refs") or []:
                 texts[f"{chat_id}:{message_id}"] = cur["text"]
         all_refs = list(cur.get("refs") or [])
-        for chat_id, message_id, sent_text in entries:
-            texts[f"{chat_id}:{message_id}"] = sent_text
+        short_keys = set(cur.get("short") or [])
+        for chat_id, message_id, sent_text, is_short in entries:
+            ref = f"{chat_id}:{message_id}"
+            texts[ref] = sent_text
+            if is_short:
+                short_keys.add(ref)
+            else:
+                short_keys.discard(ref)
             if [chat_id, message_id] not in [list(x) for x in all_refs]:
                 all_refs.append([chat_id, message_id])
         text = entries[0][2] if entries else ""
@@ -139,6 +145,7 @@ class BotState:
             "text": (cur.get("text") or text),
             "texts": texts,
             "refs": all_refs,
+            "short": sorted(short_keys),
             "ts": cur.get("ts") or time.time(),
         }
         _save_json(config.DATA_DIR / "cards.json", self.cards)
@@ -205,6 +212,36 @@ def _too_soon(state: "BotState", game_id: str, gap: float = 120.0) -> bool:
     return time.time() - float(state.last_post.get(str(game_id), 0.0)) < gap
 
 
+async def _refresh_card(app: Application, card: dict, full_text: str,
+                        short_text: str) -> int:
+    """Переписать уже существующий пост (вместо нового сообщения).
+
+    Спасает от дублей, когда бот перезапустился и потерял отметку «уже писали»:
+    вместо второй такой же карточки подписчики видят обновление первой.
+    """
+    done = 0
+    texts = card.setdefault("texts", {})
+    for chat_id, message_id in card.get("refs") or []:
+        ref = f"{chat_id}:{message_id}"
+        is_short = ref in (card.get("short") or [])
+        body = short_text if (short_text and is_short) else full_text
+        for mode in ("Markdown", None):
+            try:
+                await app.bot.edit_message_text(chat_id=chat_id, message_id=int(message_id),
+                                                text=_cut(body), parse_mode=mode)
+                texts[f"{chat_id}:{message_id}"] = body
+                done += 1
+                break
+            except TelegramError as e:
+                if "not modified" in str(e).lower():
+                    done += 1
+                    break
+                pause = _flood_pause(e)
+                if pause:
+                    await asyncio.sleep(pause)
+    return done
+
+
 async def broadcast(app: Application, text: str, meta: Optional[dict] = None) -> list:
     """Отправить прогноз: в канал короткую карточку, в личку — полную.
 
@@ -217,6 +254,15 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
     short = _short_text(meta) if meta else ""
     channel_text = short or text
 
+    # 0) По этой ставке пост уже есть — обновляем его, а не плодим дубль
+    if meta:
+        existing = state.cards.get(_card_key(meta))
+        if existing and existing.get("refs"):
+            n = await _refresh_card(app, existing, text, short)
+            if n:
+                log.info("обновил существующую карточку %s (постов: %d)", _card_key(meta), n)
+                return [list(r) for r in existing["refs"]]
+
     # 1) Канал — короткая версия
     if config.CHANNEL:
         for attempt in (1, 2):
@@ -224,7 +270,7 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
                 msg = await app.bot.send_message(config.CHANNEL, channel_text,
                                                  parse_mode="Markdown")
                 if msg is not None:
-                    entries.append((msg.chat_id, msg.message_id, channel_text))
+                    entries.append((msg.chat_id, msg.message_id, channel_text, bool(short)))
                 break
             except TelegramError as e:
                 pause = _flood_pause(e)
@@ -255,7 +301,7 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
         try:
             msg = await app.bot.send_message(chat_id, text, parse_mode="Markdown")
             if msg is not None:
-                entries.append((msg.chat_id, msg.message_id, text))
+                entries.append((msg.chat_id, msg.message_id, text, False))
         except Forbidden:
             state.subscribers.discard(chat_id)
             state.save_subs()
@@ -456,8 +502,9 @@ async def _append_itog(app: Application, card: dict, tail: str, key: str,
         if done:
             await asyncio.sleep(1.2)   # Telegram: не больше ~1 правки в секунду на канал
         base = texts.get(f"{chat_id}:{message_id}") or card.get("text") or ""
-        # в короткую карточку (без блока РАСЧЁТ) — короткий итог
-        add = short_tail if (short_tail and "РАСЧЁТ" not in base) else tail
+        is_short = (f"{chat_id}:{message_id}" in (card.get("short") or [])
+                    or ("РАСЧЁТ" not in base and bool(card.get("short") is None)))
+        add = short_tail if (short_tail and is_short) else tail
         new_text = (base + "\n\n" + add) if base else add
         for mode in ("Markdown", None):
             try:
