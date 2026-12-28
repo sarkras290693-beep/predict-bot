@@ -110,6 +110,34 @@ def _rub(v: float) -> str:
     return sign + f"{abs(v):,.0f}".replace(",", " ") + " ₽"
 
 
+def short_result_line(meta: dict, h: int, a: int, won: bool) -> str:
+    """Короткий итог для подписчиков: одна строка вместо блока на 10 строк."""
+    sport = meta.get("unit") or meta.get("sport", "")
+    total = h + a
+    m = meta.get("market")
+    if m in ("it_home_over", "it_away_over"):
+        detail = f"{h}:{a}"
+    elif m in ("home_more", "away_more"):
+        detail = f"{h}:{a}"
+    elif m in ("goal_in_period", "btts"):
+        detail = f"{h}:{a} — {total} {unit_word(sport, total)}"
+    else:
+        detail = f"{h}:{a} = {total} {unit_word(sport, total)}"
+    p = float(meta.get("p") or 0.0)
+    odds = (1.0 / p) if p > 0.02 else 0.0
+    stake = float(meta.get("stake") or 0.0)
+    if won and odds:
+        money = f"*+{_rub(stake * (odds - 1.0)).lstrip('+')}*"
+    elif won:
+        money = "*зашло*"
+    else:
+        money = f"*−{stake:,.0f} ₽*".replace(",", " ")
+    head = "✅ *ЗАШЛО*" if won else "❌ *МИМО*"
+    title = meta.get("period_label") or "отрезка"
+    head_line = "🏁 *ИТОГ МАТЧА*" if title in ("матча", "матч") else f"🏁 *ИТОГ · {title}*"
+    return "\n".join([SEP2, head_line, f"{head} · {detail} · {money}"])
+
+
 def result_line(meta: dict, h: int, a: int, won: bool) -> str:
     """Итог, который дописывается в пост после окончания отрезка."""
     sport = meta.get("sport", "")

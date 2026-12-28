@@ -116,7 +116,7 @@ class BotState:
         self.bans_ts: float = 0.0
 
     # --- карточки и статистика -------------------------------------------
-    def add_card(self, key: str, meta: dict, text: str, refs: list) -> None:
+    def add_card(self, key: str, meta: dict, entries: list) -> None:
         """Запомнить карточку, чтобы потом дописать в неё итог.
 
         Одна и та же ставка может публиковаться несколько раз (вход в отрезок и
@@ -128,12 +128,12 @@ class BotState:
         if not texts and cur.get("text"):
             for chat_id, message_id in cur.get("refs") or []:
                 texts[f"{chat_id}:{message_id}"] = cur["text"]
-        for chat_id, message_id in refs:
-            texts[f"{chat_id}:{message_id}"] = text
         all_refs = list(cur.get("refs") or [])
-        for r in refs:
-            if list(r) not in [list(x) for x in all_refs]:
-                all_refs.append(list(r))
+        for chat_id, message_id, sent_text in entries:
+            texts[f"{chat_id}:{message_id}"] = sent_text
+            if [chat_id, message_id] not in [list(x) for x in all_refs]:
+                all_refs.append([chat_id, message_id])
+        text = entries[0][2] if entries else ""
         self.cards[key] = {
             "meta": cur.get("meta") or meta,
             "text": (cur.get("text") or text),
@@ -206,21 +206,25 @@ def _too_soon(state: "BotState", game_id: str, gap: float = 120.0) -> bool:
 
 
 async def broadcast(app: Application, text: str, meta: Optional[dict] = None) -> list:
-    """Отправить прогноз: в канал (если настроен) и личным подписчикам.
+    """Отправить прогноз: в канал короткую карточку, в личку — полную.
 
-    meta — описание ставки; если передано, карточка запоминается,
-    чтобы после окончания отрезка дописать в этот же пост итог.
+    Подписчики в канале пугаются простыней с расчётами, поэтому им уходит
+    короткая версия (5 строк). Полная — владельцу бота в личку, чтобы было
+    видно всю логику. Итог потом дописывается в оба варианта.
     """
     state: BotState = app.bot_data["state"]
-    refs: list[list] = []
+    entries: list[tuple] = []                 # (chat_id, message_id, отправленный текст)
+    short = _short_text(meta) if meta else ""
+    channel_text = short or text
 
-    # 1) Канал
+    # 1) Канал — короткая версия
     if config.CHANNEL:
         for attempt in (1, 2):
             try:
-                msg = await app.bot.send_message(config.CHANNEL, text, parse_mode="Markdown")
+                msg = await app.bot.send_message(config.CHANNEL, channel_text,
+                                                 parse_mode="Markdown")
                 if msg is not None:
-                    refs.append([msg.chat_id, msg.message_id])
+                    entries.append((msg.chat_id, msg.message_id, channel_text))
                 break
             except TelegramError as e:
                 pause = _flood_pause(e)
@@ -236,33 +240,33 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
     max_pub: Optional[MaxPublisher] = app.bot_data.get("max")
     if max_pub is not None and max_pub.configured:
         try:
-            sent_n = await max_pub.broadcast(text)
+            sent_n = await max_pub.broadcast(channel_text)
             if sent_n:
                 log.debug("MAX: отправлено в %d чат(ов)", sent_n)
         except Exception as e:
             log.warning("MAX: %s", e)
 
-    # 3) Личные подписчики (если не включён режим «только канал»)
+    # 3) Личные подписчики — полная версия (её видит владелец бота)
     if config.CHANNEL_ONLY:
-        if meta and refs:
-            state.add_card(_card_key(meta), meta, text, refs)
-        return refs
+        if meta and entries:
+            state.add_card(_card_key(meta), meta, entries)
+        return [e[:2] for e in entries]
     for chat_id in list(state.subscribers):
         try:
             msg = await app.bot.send_message(chat_id, text, parse_mode="Markdown")
             if msg is not None:
-                refs.append([msg.chat_id, msg.message_id])
+                entries.append((msg.chat_id, msg.message_id, text))
         except Forbidden:
             state.subscribers.discard(chat_id)
             state.save_subs()
         except TelegramError as e:
             log.warning("send %s: %s", chat_id, e)
 
-    if meta and refs:
-        state.add_card(_card_key(meta), meta, text, refs)
+    if meta and entries:
+        state.add_card(_card_key(meta), meta, entries)
         if meta.get("game_id"):
             state.last_post[str(meta["game_id"])] = time.time()
-    return refs
+    return [e[:2] for e in entries]
 
 
 def _note(msg: str) -> None:
@@ -442,7 +446,8 @@ def _flood_pause(e: Exception) -> float:
     return max(1.0, min(30.0, secs))
 
 
-async def _append_itog(app: Application, card: dict, tail: str, key: str) -> bool:
+async def _append_itog(app: Application, card: dict, tail: str, key: str,
+                       short_tail: str = "") -> bool:
     """Дописать итог во ВСЕ посты карточки. Возвращает True, если хоть один обновлён."""
     texts = card.get("texts") or {}
     refs = card.get("refs") or []
@@ -451,7 +456,9 @@ async def _append_itog(app: Application, card: dict, tail: str, key: str) -> boo
         if done:
             await asyncio.sleep(1.2)   # Telegram: не больше ~1 правки в секунду на канал
         base = texts.get(f"{chat_id}:{message_id}") or card.get("text") or ""
-        new_text = (base + "\n\n" + tail) if base else tail
+        # в короткую карточку (без блока РАСЧЁТ) — короткий итог
+        add = short_tail if (short_tail and "РАСЧЁТ" not in base) else tail
+        new_text = (base + "\n\n" + add) if base else add
         for mode in ("Markdown", None):
             try:
                 await app.bot.edit_message_text(chat_id=chat_id, message_id=int(message_id),
@@ -503,7 +510,8 @@ async def _settle_soccer_by_summary(app: Application, state: "BotState", key: st
     h, a = int(pts[0]), int(pts[1])
     won = settler.evaluate(meta, h, a)
     tail = settler.result_line(meta, h, a, won)
-    if not await _append_itog(app, card, tail, key):
+    short_tail = settler.short_result_line(meta, h, a, won)
+    if not await _append_itog(app, card, tail, key, short_tail):
         return True          # попробуем в следующий раз
     _register_card_result(state, meta, won, h + a, card.get("ts"))
     state.drop_card(key)
@@ -644,7 +652,8 @@ async def _settle_corners(app: Application) -> None:
                 f"📊 *ИТОГ · угловые*: {ch}:{ca} = {total} угловых\n"
                 f"{'✅ *ЗАШЛО*' if won else '❌ *НЕ ЗАШЛО*'} — {meta.get('bet_text')}\n"
                 f"💵 {'+' if won else '−'}{_money(abs(money))} при ставке {_money(config.STAKE_RUB)}")
-        if not await _append_itog(app, card, tail, key):
+        short_tail = settler.short_result_line(meta, ch, ca, won)
+        if not await _append_itog(app, card, tail, key, short_tail):
             continue
         _register_card_result(state, meta, won, total, card.get("ts"))
         state.drop_card(key)
@@ -702,7 +711,8 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
         h, a = pts
         won = settler.evaluate(meta, h, a)
         tail = settler.result_line(meta, h, a, won)
-        if not await _append_itog(app, card, tail, key):
+        short_tail = settler.short_result_line(meta, h, a, won)
+        if not await _append_itog(app, card, tail, key, short_tail):
             continue          # не смогли обновить посты — попробуем на следующем скане
         _register_card_result(state, meta, won, h + a, card.get("ts"))
         state.drop_card(key)
@@ -1048,14 +1058,102 @@ def _pick(cands: list[tuple]) -> tuple[str, float, str, dict]:
     return "", 0.0, "", {}
 
 
+def _segment_nom(sport: str, period: int) -> str:
+    """Название отрезка в именительном падеже: «2-я четверть», «1-й тайм»."""
+    if period <= 0:
+        return "матч"
+    if sport == "basketball":
+        return "овертайм" if period > 4 else f"{period}-я четверть"
+    if sport == "hockey":
+        return "овертайм" if period > 3 else f"{period}-й период"
+    return f"{period}-й тайм"
+
+
+def _short_bet(text: str, limit: int = 78) -> str:
+    """Ставку для канала сокращаем: убираем пояснения в скобках и хвосты."""
+    t = " ".join((text or "").split())
+    out, depth = [], 0
+    for ch in t:
+        if ch == "(":
+            depth += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            continue
+        if depth == 0:
+            out.append(ch)
+    t = "".join(out).replace(" ,", ",").strip(" ,.;")
+    t = t[0].upper() + t[1:] if t else t
+    if len(t) > limit:
+        cut = t[:limit]
+        t = cut[:cut.rfind(" ")] + "…" if " " in cut else cut + "…"
+    return t
+
+
+def _short_text(meta: dict) -> str:
+    """Короткая карточка для подписчиков: 5–6 строк, только суть.
+
+    Полная версия с расчётами уходит в личку владельцу бота: в канале простыни
+    пугают людей, поэтому там счёт, ставка, кэф и выплата.
+    """
+    if not meta:
+        return ""
+    sport = meta.get("unit") or meta.get("sport") or "soccer"
+    icon = {"basketball": "🏀", "hockey": "🏒", "soccer": "⚽",
+            "corners": "🚩", "tennis": "🎾"}.get(sport, "🎯")
+    league = (meta.get("league_ru") or "").strip()
+    seg = (meta.get("segment") or "").strip()
+    clock = (meta.get("clock") or "").strip()
+    when = " · ".join(x for x in (seg, clock if _clock_is_time(clock) else "") if x)
+    head = f"{icon} *{league}*" + (f" · {when}" if when else "")
+    home, away = meta.get("home") or "", meta.get("away") or ""
+    h, a = meta.get("h"), meta.get("a")
+    score = f"{h} : {a}" if h is not None and a is not None else "—"
+    bet = _short_bet(meta.get("bet_text") or "ставка")
+    p = float(meta.get("p") or 0.0)
+    odds = (1.0 / p) if p > 0.02 else 0.0
+    stake = float(meta.get("stake") or config.STAKE_RUB)
+    payout = stake * odds if odds else 0.0
+    gmark = {"A": "🟢 A · сильная", "B": "🟡 B · рабочая",
+             "C": "🟠 C · наблюдение"}.get(meta.get("grade") or "", "")
+    money = ""
+    if odds:
+        money = (f"кф {odds:.2f} · {p * 100:.0f}% · {stake:,.0f} ₽ → {payout:,.0f} ₽"
+                 ).replace(",", " ")
+    lines = [head, f"*{home} {score} {away}*".replace("  ", " ").strip()]
+    if meta.get("seg_h") is not None:
+        lines.append(f"счёт отрезка: {meta['seg_h']} : {meta['seg_a']}")
+    lines += ["━━━━━━━━━━━━━━━", f"🎯 {bet}"]
+    if money:
+        lines.append(f"💰 {money}")
+    if gmark:
+        lines.append(gmark)
+    return "\n".join(lines)
+
+
 def _mk_meta(g: Game, sport: str, period: int, period_label: str,
              market: str, line: float, pick: str, p: float) -> dict:
     """Описание ставки для последующего подсчёта итога."""
     src = {k: g.ref.get(k) for k in ("league_key", "event_id", "game_id", "tournament")
            if g.ref.get(k) is not None}
+    seg_nom = _segment_nom(sport, int(period))
+    seg_h = seg_a = None
+    if int(period) > 0:                      # счёт именно этого отрезка (если знаем)
+        ps = (g.ref or {}).get("period_scores") or {}
+        pair = ps.get(int(period)) or ps.get(str(int(period)))
+        if pair:
+            try:
+                seg_h, seg_a = int(pair[0]), int(pair[1])
+            except (TypeError, IndexError, ValueError):
+                seg_h = seg_a = None
     return {"sport": sport, "game_id": g.id, "period": int(period),
             "period_label": period_label, "market": market,
-            "line": float(line), "bet_text": pick, "p": float(p), "src": src}
+            "line": float(line), "bet_text": pick, "p": float(p), "src": src,
+            # контекст матча — из него собирается короткая карточка для подписчиков
+            "home": g.home, "away": g.away, "h": g.home_score, "a": g.away_score,
+            "clock": g.clock or "", "league_ru": g.league_ru or g.league,
+            "segment": seg_nom, "seg_h": seg_h, "seg_a": seg_a,
+            "stake": config.STAKE_RUB}
 
 
 SEP = "━━━━━━━━━━━━━━━"
@@ -2173,6 +2271,8 @@ def _tennis_text(m: sources_tennis.TennisMatch, f: TennisForecast,
     meta = {"sport": "tennis", "game_id": m.id, "period": 0, "period_label": "матча",
             "market": "total_over", "line": float(main["line"]), "bet_text": label,
             "p": float(main["p"]), "legs": legs, "stake": config.STAKE_RUB,
+            "home": m.p1, "away": m.p2, "h": a, "a": b, "clock": "",
+            "league_ru": f"{m.tour} · {m.tournament}", "segment": f"{m.set_no}-й сет",
             "grade": ("B" if float(main["p"]) >= config.GOOD_P_CARD else "C")}
 
     lines += _pick_block(label, main["p"], f"ТБ {main['line']:.1f} геймов", [])
@@ -2234,7 +2334,8 @@ async def settle_tennis_cards(app: Application, matches: list) -> None:
         total = p1_total + p2_total
         won = total > float(meta.get("line") or 0)
         tail = settler.result_line(meta, p1_total, p2_total, won)
-        if not await _append_itog(app, card, tail, key):
+        short_tail = settler.short_result_line(meta, p1_total, p2_total, won)
+        if not await _append_itog(app, card, tail, key, short_tail):
             continue
         _register_card_result(state, meta, won, total, card.get("ts"))
         state.drop_card(key)
