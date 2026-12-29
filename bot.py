@@ -2419,7 +2419,11 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
                        f"{meta.get('signals') or 'нет данных'} · перевес {meta.get('edge')}")
         return False
     sport, market = meta.get("sport"), meta.get("market")
-    if config.AUTO_BAN_ENABLED and (sport, market) in _bans(state):
+    # _bans() не только банит рынки: она обновляет авто-калибровку и список
+    # «видов в проверке». Поэтому вызываем её всегда, даже при выключенном автобане
+    # (внутри кэш на 10 минут, тяжёлых расчётов нет).
+    banned = _bans(state)
+    if config.AUTO_BAN_ENABLED and (sport, market) in banned:
         _log_skip(key, f"автобан рынка {sport}:{market} · пропуск {what} · {key}")
         return False
     edge = meta.get("edge")
