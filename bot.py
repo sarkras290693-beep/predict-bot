@@ -2650,6 +2650,26 @@ def _published_last_hour(state: BotState) -> int:
     return sum(1 for t in _pub_times(state) if now - t < 3600)
 
 
+_CYCLE_COUNT = [0]        # сколько карточек ушло в этом цикле сканирования
+
+
+def _reset_cycle_budget() -> None:
+    """Обнулить счётчик цикла перед новым сканом."""
+    _CYCLE_COUNT[0] = 0
+
+
+def _burst_blocked(state: "BotState") -> bool:
+    """Не даём вывалить пачку карточек разом.
+
+    Так бывает после перезапуска: бот не помнит, что публиковал до падения, и
+    «догоняет» все идущие отрезки сразу — 29.12 в канал ушло 24 карточки за
+    30 секунд. Теперь есть бюджет на цикл и проверка частоты за 3 минуты.
+    """
+    now = time.time()
+    recent = sum(1 for t in _pub_times(state) if now - t < 180)
+    return recent >= int(getattr(config, "MAX_CARDS_PER_3MIN", 12) or 0)
+
+
 def _channel_allowed(state: "BotState", meta: Optional[dict]) -> bool:
     """Стоит ли отдавать карточку в канал. В личку владельцу идёт всегда.
 
@@ -2668,6 +2688,7 @@ def _channel_allowed(state: "BotState", meta: Optional[dict]) -> bool:
 
 
 def _bump_published(state: BotState) -> None:
+    _CYCLE_COUNT[0] += 1
     day = settler.day_key()
     pub = state.stats.setdefault("published", {})
     pub[day] = int(pub.get(day, 0)) + 1
@@ -2738,6 +2759,14 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
         return False
     edge = meta.get("edge")
     strong_a = (grade == "A" and edge is not None and float(edge) >= config.STRONG_EDGE)
+    per_cycle = int(getattr(config, "MAX_CARDS_PER_CYCLE", 0) or 0)
+    if per_cycle and _CYCLE_COUNT[0] >= per_cycle and not strong_a:
+        _log_skip(key, f"бюджет цикла ({_CYCLE_COUNT[0]}/{per_cycle}): "
+                       f"пропуск {what} · {key}")
+        return False
+    if _burst_blocked(state) and not strong_a:
+        _log_skip(key, f"залп: слишком часто публикуем — пропуск {what} · {key}")
+        return False
     hour = _published_last_hour(state)
     if hour >= config.MAX_CARDS_PER_HOUR and not (strong_a or config.COVER_ALL):
         _log_skip(key, f"часовой лимит {hour}/{config.MAX_CARDS_PER_HOUR}: пропуск {what} · {key}")
@@ -3279,6 +3308,7 @@ async def scan(app: Application) -> None:
             except Exception:
                 log.exception("tennis %s", getattr(m, "id", "?"))
 
+        _reset_cycle_budget()
         for g in games:
             try:
                 if g.sport == "hockey":
