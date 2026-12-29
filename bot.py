@@ -2608,6 +2608,7 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
         return False
     state.mark(key)
     refs = await broadcast(app, text, meta)
+    _need_sync()                    # сохраняем метку сразу, а не через 3 минуты
     mk = ""
     if (meta or {}).get("market_price"):
         e = (meta or {}).get("market_edge")
@@ -3331,6 +3332,19 @@ def _start_ts(g: Game) -> float:
 PREMARKET_CHAT_FILE = "prematch_chat.txt"
 
 
+def _need_sync() -> None:
+    """Пометить, что состояние надо сохранить немедленно.
+
+    Иначе метка «эта ставка уже опубликована» лежит только в памяти и в data/,
+    а data/ уезжает в репозиторий раз в 3 минуты — при перезапуске бот забывал
+    свежую карточку и выдавал по тому же матчу вторую такую же.
+    """
+    try:
+        (config.DATA_DIR / ".need_sync").write_text(str(int(time.time())), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _prematch_chat() -> str:
     """id канала для прематча: сначала секрет/переменная, потом файл в data/."""
     env = (getattr(config, "PREMARKET_CHANNEL", "") or "").strip()
@@ -3478,6 +3492,7 @@ async def prematch_scan(app: Application) -> None:
                 "prematch": True}
         state.add_card(pk.key, meta, entries)
         state.mark(pk.key)
+        _need_sync()
         seen_games.add(pk.game_id)
         sent_now += 1
         state.sent[today_key] = int(state.sent.get(today_key) or 0) + 1

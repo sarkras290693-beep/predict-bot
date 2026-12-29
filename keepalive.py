@@ -111,6 +111,15 @@ def main() -> None:
         proc = subprocess.Popen([sys.executable, "bot.py"], cwd=ROOT)
         while proc.poll() is None:
             time.sleep(5)
+            # срочное сохранение: бот только что опубликовал карточку
+            mark = ROOT / "data" / ".need_sync"
+            if mark.exists():
+                try:
+                    mark.unlink()
+                except OSError:
+                    pass
+                save()
+                last_save = time.time()
             if time.time() - last_save > PUSH_EVERY:
                 save()
                 last_save = time.time()
