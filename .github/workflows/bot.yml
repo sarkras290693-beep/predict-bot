@@ -45,7 +45,8 @@ jobs:
             echo "TELEGRAM_CHANNEL_ONLY=1"
             echo "MAX_BOT_TOKEN=${MAX_TOKEN}"
             echo "MAX_CHAT_ID=${MAX_CHAT}"
-            echo "PREMARKET_CHANNEL=${PM_CHANNEL}"
+            # канал прематча: секрет, а если он не задан — канал по умолчанию
+            echo "PREMARKET_CHANNEL=${PM_CHANNEL:--1003782287106}"
           } > .env
           # не печатаем сам токен
           echo "строк в .env: $(wc -l < .env)"
