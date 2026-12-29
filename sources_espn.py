@@ -136,6 +136,7 @@ def parse_nhl_event(event: dict) -> Game:
         ref={
             "event_id": str(event.get("id")),
             "league_key": "nhl",
+            "date": event.get("date") or "",
             "home_id": home_id,
             "away_id": away_id,
             "clock_secs": status.get("clock"),
@@ -257,6 +258,7 @@ def parse_soccer_event(event: dict, league_key: str, league_ru: str, avg_total: 
             "event_id": str(event.get("id")),
             "league_key": league_key,
             "avg_total": avg_total,
+            "date": event.get("date") or "",
             "home_id": home_id,
             "away_id": away_id,
             "clock_secs": status.get("clock"),
@@ -385,6 +387,7 @@ def parse_basketball_event(event: dict, league_key: str, league_ru: str, meta: d
         ref={
             "event_id": str(event.get("id")),
             "league_key": league_key,
+            "date": event.get("date") or "",
             "avg_total": meta.get("avg_total", 200.0),
             "period_minutes": meta.get("period_minutes", 12.0),
             "periods": meta.get("periods", 4),

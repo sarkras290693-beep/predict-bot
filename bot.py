@@ -100,6 +100,7 @@ PIN_TEXT = """📌 *КАК ЧИТАТЬ ПРОГНОЗЫ «СПОРТИВНЫЙ 
 5️⃣ Если у букмекера кэф ниже нашего — ставка уже невыгодна, пропустите
 
 *Команды в личке бота*
+/today — расписание матчей на сегодня (время МСК)
 /games — что идёт прямо сейчас
 /predict — прогнозы по живым матчам
 /stats — статистика и ROI
@@ -3215,6 +3216,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("games", cmd_games))
+    app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("predict", cmd_predict))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("channel", cmd_channel))
