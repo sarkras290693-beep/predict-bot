@@ -325,14 +325,22 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
                 log.info("обновил существующую карточку %s (постов: %d)", _card_key(meta), n)
                 return [list(r) for r in existing["refs"]]
 
-    # 1) Канал — короткая версия
-    if config.CHANNEL:
+    to_channel = _channel_allowed(state, meta)
+    if meta is not None:
+        meta["channel"] = to_channel
+
+    # 1) Канал — короткая версия (если не выбрали лимит на этот час)
+    if config.CHANNEL and not to_channel:
+        log.info("канал пропущен (лимит %s/час): карточка только в личку владельцу",
+                 config.CHANNEL_MAX_PER_HOUR)
+    if config.CHANNEL and to_channel:
         for attempt in (1, 2):
             try:
                 msg = await app.bot.send_message(config.CHANNEL, channel_text,
                                                  parse_mode="Markdown")
                 if msg is not None:
                     entries.append((msg.chat_id, msg.message_id, channel_text, bool(short)))
+                    _bump_published(state)
                 break
             except TelegramError as e:
                 pause = _flood_pause(e)
@@ -346,7 +354,7 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
 
     # 2) Мессенджер MAX (если настроен)
     max_pub: Optional[MaxPublisher] = app.bot_data.get("max")
-    if max_pub is not None and max_pub.configured:
+    if max_pub is not None and max_pub.configured and to_channel:
         try:
             sent_n = await max_pub.broadcast(channel_text)
             if sent_n:
@@ -2306,11 +2314,27 @@ def _published_last_hour(state: BotState) -> int:
     return sum(1 for t in _pub_times(state) if now - t < 3600)
 
 
+def _channel_allowed(state: "BotState", meta: Optional[dict]) -> bool:
+    """Стоит ли отдавать карточку в канал. В личку владельцу идёт всегда.
+
+    Ночью играет 60+ матчей NCAA/NBA — без ограничения подписчики получают
+    сотни постов за ночь. Канал получает не больше CHANNEL_MAX_PER_HOUR,
+    причём слабые (C) — только если час ещё пустой.
+    """
+    grade = (meta or {}).get("grade") or "C"
+    hour = _published_last_hour(state)
+    day = _published_today(state)
+    if grade == "C":
+        return hour < min(4, config.CHANNEL_MAX_PER_HOUR) and day < config.CHANNEL_MAX_PER_DAY
+    return hour < config.CHANNEL_MAX_PER_HOUR and day < config.CHANNEL_MAX_PER_DAY
+
+
 def _bump_published(state: BotState) -> None:
     day = settler.day_key()
     pub = state.stats.setdefault("published", {})
     pub[day] = int(pub.get(day, 0)) + 1
     _pub_times(state).append(time.time())
+    _save_json(config.DATA_DIR / "stats.json", state.stats)   # чтобы лимит пережил перезапуск
     # чистим старое, чтобы файл не рос
     for k in sorted(pub)[:-14]:
         pub.pop(k, None)
@@ -2405,9 +2429,9 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
         return False
     state.mark(key)
     refs = await broadcast(app, text, meta)
-    _bump_published(state)
-    _note(f"карточка {what} · {key} · постов {len(refs)} · "
-          f"{(meta or {}).get('bet_text','')}")
+    _note(f"карточка {what} · {key} · постов {len(refs)}"
+          f"{' · в канал' if (meta or {}).get('channel') else ' · только в личку'}"
+          f" · {(meta or {}).get('bet_text','')}")
     return True
 
 
