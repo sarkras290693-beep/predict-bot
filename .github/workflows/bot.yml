@@ -37,6 +37,7 @@ jobs:
           TG_CHANNEL: ${{ secrets.TELEGRAM_CHANNEL }}
           MAX_TOKEN: ${{ secrets.MAX_BOT_TOKEN }}
           MAX_CHAT: ${{ secrets.MAX_CHAT_ID }}
+          PM_CHANNEL: ${{ secrets.PREMARKET_CHANNEL }}
         run: |
           {
             echo "TELEGRAM_BOT_TOKEN=${TG_TOKEN}"
@@ -44,6 +45,7 @@ jobs:
             echo "TELEGRAM_CHANNEL_ONLY=1"
             echo "MAX_BOT_TOKEN=${MAX_TOKEN}"
             echo "MAX_CHAT_ID=${MAX_CHAT}"
+            echo "PREMARKET_CHANNEL=${PM_CHANNEL}"
           } > .env
           # не печатаем сам токен
           echo "строк в .env: $(wc -l < .env)"
