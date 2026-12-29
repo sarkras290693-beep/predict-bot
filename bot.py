@@ -2762,6 +2762,24 @@ def _log_skip(key: str, msg: str) -> None:
 _PERIOD_MARKET = {"goal_in_period": ("total", 0.5, "over")}
 
 
+_PRICE_MISS_TS: dict[str, float] = {}
+
+
+def _note_price_miss(sport: str, period) -> None:
+    """Раз в полчаса пишем в журнал, что живого рынка на отрезок нет.
+
+    Нужно, чтобы понять по факту: Pinnacle отдаёт живые тоталы периодов
+    (в хоккее и баскетболе) или только тотал всего матча. Без этой строки
+    в логах не отличить «нет цены» от «сломалось».
+    """
+    key = f"{sport}:{period}"
+    now = time.time()
+    if now - _PRICE_MISS_TS.get(key, 0.0) < 1800:
+        return
+    _PRICE_MISS_TS[key] = now
+    _note(f"живой рынок: нет цены на период {period} · {sport} (Pinnacle)")
+
+
 async def _apply_market(app: Application, meta: dict) -> Optional[float]:
     """Достаём реальный кф с рынка и запас по нему. None — рынок не нашли."""
     if not getattr(config, "MARKET_ODDS_ENABLED", False) or not meta:
@@ -2785,14 +2803,19 @@ async def _apply_market(app: Application, meta: dict) -> Optional[float]:
         line = None
     if kind == "total" and line is None:
         return None
+    # предматчевые рынки и живые лежат в разных фидах Pinnacle: у идущего
+    # матча предматчевый фид отдаёт уже закрытые линии, брать их нельзя
+    live = not bool(meta.get("prematch"))
     try:
         found = await sources_odds.find_price(
             session, sport, meta.get("league_ru") or "", meta.get("home") or "",
-            meta.get("away") or "", period, kind, line, side)
+            meta.get("away") or "", period, kind, line, side, live=live)
     except Exception as e:
         log.warning("рынок: %s", e)
         return None
     if not found:
+        if live:
+            _note_price_miss(sport, period)
         return None
     price = float(found["price"])
     meta["market_price"] = price

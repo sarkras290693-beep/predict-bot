@@ -57,6 +57,7 @@ _CACHE: dict[str, Any] = {}
 _TTL_LEAGUES = 3600.0
 _TTL_MATCHUPS = 45.0
 _TTL_MARKETS = 25.0
+_TTL_MARKETS_LIVE = 20.0
 
 
 def _norm(name: str, c_style: bool = False) -> str:
@@ -138,6 +139,27 @@ async def _markets(session: aiohttp.ClientSession, matchup_id: int) -> list[dict
     return data
 
 
+async def _markets_live(session: aiohttp.ClientSession, matchup_id: int) -> list[dict]:
+    """Живые рынки матча.
+
+    Предматчевый фид (/markets/related/straight) отдаёт линии с прошедшим
+    cutoffAt — для идущего матча это мусор. Живые цены лежат отдельно,
+    в /markets/straight, и обновляются каждые несколько секунд.
+    """
+    key = f"mlive:{matchup_id}"
+    hit = _CACHE.get(key)
+    if hit and time.time() - hit[0] < _TTL_MARKETS_LIVE:
+        return hit[1]
+    try:
+        data = await _api(session, f"/matchups/{matchup_id}/markets/straight")
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    _CACHE[key] = (time.time(), data)
+    return data
+
+
 def _participants(m: dict) -> tuple[str, str]:
     ps = m.get("participants") or []
     home = away = ""
@@ -153,6 +175,45 @@ def _participants(m: dict) -> tuple[str, str]:
     return home, away
 
 
+# Производные «лиги» Pinnacle: угловые, ставки на игроков, спецрынки. Названия
+# у них начинаются так же, как у настоящих («England - Premier League Corners»),
+# и раньше бот цеплялся именно за них: в такой лиге нет матчей, поэтому цена
+# рынка не находилась никогда. Теперь такие лиги отбрасываем.
+_DERIVATIVE = ("corners", "props", "player", "specials", "special", "futures",
+               "outright", "correct score", "team total", "1st half", "2nd half",
+               "quarter", "period", "half ", "exact", "handicap", "totals",
+               "team props", "goalscorer", "assists", "rebounds", "bookings",
+               "cards", "shots", "race to")
+
+
+def _pick_league(leagues: list[dict], hints: list[str]) -> Optional[dict]:
+    """Выбрать настоящую лигу, а не её производную (угловые, спецрынки и т.п.).
+
+    Приоритет: точное совпадение названия → самая короткая подходящая линия
+    (базовая лига всегда короче производной) → больше всего матчей.
+    """
+    cands = []
+    for lg in leagues or []:
+        name = str(lg.get("name") or "").strip()
+        low = name.lower()
+        if not any(h.lower() in low for h in hints):
+            continue
+        cands.append((name, lg))
+    if not cands:
+        return None
+
+    def rank(item):
+        name, lg = item
+        low = name.lower()
+        deriv = any(d in low for d in _DERIVATIVE)
+        exact = 0 if any(low == h.lower() for h in hints) else 1
+        return (deriv, exact, len(name), -int(lg.get("matchupCount") or 0))
+
+    cands.sort(key=rank)
+    name, lg = cands[0]
+    return lg
+
+
 async def _find_matchup(session: aiohttp.ClientSession, sport: str, league_ru: str,
                         home: str, away: str) -> Optional[dict]:
     """Матч у Pinnacle по нашим названиям команд (или None)."""
@@ -163,12 +224,8 @@ async def _find_matchup(session: aiohttp.ClientSession, sport: str, league_ru: s
         leagues = await _leagues(session, sport)
     except Exception:
         return None
-    league_id = None
-    for lg in leagues:
-        name = str(lg.get("name") or "")
-        if any(h.lower() in name.lower() for h in hints):
-            league_id = lg.get("id")
-            break
+    picked = _pick_league(leagues, hints)
+    league_id = picked.get("id") if picked else None
     if not league_id:
         return None
     try:
@@ -219,7 +276,8 @@ async def match_markets(session: aiohttp.ClientSession, sport: str, league_ru: s
 
 async def find_price(session: aiohttp.ClientSession, sport: str, league_ru: str,
                      home: str, away: str, period: Optional[int],
-                     kind: str, line: Optional[float], side: str) -> Optional[dict]:
+                     kind: str, line: Optional[float], side: str,
+                     live: bool = False) -> Optional[dict]:
     """Цена рынка для нашего рынка. None — если матч или рынок не нашли."""
     if not config.MARKET_ODDS_ENABLED or sport not in SPORT_IDS:
         return None
@@ -230,37 +288,48 @@ async def find_price(session: aiohttp.ClientSession, sport: str, league_ru: str,
         leagues = await _leagues(session, sport)
     except Exception:
         return None
-    league_id = None
-    for lg in leagues:
-        name = str(lg.get("name") or "")
-        if any(h.lower() in name.lower() for h in hints):
-            league_id = lg.get("id")
-            break
+    picked = _pick_league(leagues, hints)      # настоящая лига, не «угловые»
+    league_id = picked.get("id") if picked else None
     if not league_id:
         return None
     try:
         matchups = await _matchups(session, league_id)
     except Exception:
         return None
-    target = None
+    # У одного матча Pinnacle держит несколько записей: сам матч (type=matchup)
+    # и «спецрынки» на него. Раньше брали первую попавшуюся — часто это был
+    # спецрынок без живых цен. Теперь порядок: настоящий матч, потом живая
+    # версия, потом остальное.
+    found: list[dict] = []
     for m in matchups:
         h, a = _participants(m)
         if not h or not a:
             continue
         if ((_team_match(home, h) and _team_match(away, a)) or
                 (_team_match(home, a) and _team_match(away, h))):
-            target = m
-            break
-    if not target:
+            found.append(m)
+    if not found:
         return None
-    try:
-        markets = await _markets(session, target["id"])
-    except Exception:
-        return None
-
+    found.sort(key=lambda m: (0 if str(m.get("type")) == "matchup" else 1,
+                              0 if bool((m.get("parent") or {}).get("isLive")) == live else 1))
     pnum = 0 if period in (None, 0) else int(period)
+    markets: list[dict] = []
+    target = found[0]
+    for cand in found:
+        try:
+            got = (await _markets_live(session, cand["id"]) if live
+                   else await _markets(session, cand["id"]))
+        except Exception:
+            got = []
+        if got:
+            markets, target = got, cand
+            break
+    if not markets:
+        return None
     mid = str(target["id"])
-    markets = [m for m in markets if str(m.get("matchupId")) == mid]
+    # в живом фиде поля matchupId нет — фильтруем по нему только если он есть
+    markets = [m for m in markets
+               if m.get("matchupId") is None or str(m.get("matchupId")) == mid]
     for mk in markets:
         if mk.get("period") != pnum:
             continue
