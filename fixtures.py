@@ -24,7 +24,7 @@ SOCCER_SHOW = [
     "uefa.champions", "uefa.europa", "uefa.europa.conf",
     "ned.1", "por.1", "tur.1", "bel.1", "sco.1",
     "usa.1", "mex.1", "bra.1", "arg.1",
-    "jpn.1", "aus.1", "chn.1",
+    "jpn.1", "aus.1", "chn.1", "tha.1", "idn.1", "sgp.1", "ind.1",
     "fifa.world", "fifa.worldq.afc", "fifa.worldq.conmebol",
 ]
 BASKET_SHOW = ["nba", "wnba", "nbl", "ncaa", "fiba"]

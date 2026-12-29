@@ -33,6 +33,7 @@ import config
 import fixtures
 import settler
 import sources_tennis
+import sources_euroleague
 import signals
 from predictor import (
     QuarterForecast,
@@ -2788,6 +2789,16 @@ async def scan(app: Application) -> None:
         except Exception as e:
             log.warning("khl calendar: %s", e)
 
+        # Евролига — открытый API, ESPN её не отдаёт
+        if getattr(config, "EUROLEAGUE_ENABLED", False):
+            try:
+                el_games = await sources_euroleague.fetch_games(session)
+                games += el_games
+                if el_games:
+                    log.info("евролига: %d матчей", len(el_games))
+            except Exception as e:
+                log.warning("euroleague: %s", e)
+
         tennis: list = []
         if config.TENNIS_ENABLED:
             try:
@@ -3049,6 +3060,11 @@ async def post_fixtures(app: Application) -> None:
         log.warning("расписание: %s", e)
         _note(f"расписание: ОШИБКА {e}")
         return
+    try:
+        games = games + _extra_fixtures(state)
+        games.sort(key=lambda g: (fixtures.SPORT_ORDER.get(g["sport"], 9), g["local"]))
+    except Exception:
+        log.exception("расписание: КХЛ/Евролига")
     text = fixtures.fixtures_text(games)
     if config.CHANNEL:
         try:
@@ -3086,14 +3102,56 @@ async def _catchup_daily(app: Application) -> None:
         await post_fixtures(app)
 
 
+def _extra_fixtures(state: BotState) -> list[dict]:
+    """КХЛ и Евролига в формате расписания: ESPN их не отдаёт, берём из скана."""
+    utc = datetime.timezone.utc
+    msk = datetime.timezone(datetime.timedelta(hours=3))
+    out: list[dict] = []
+    for g in state.last_games:
+        if g.source not in ("khl", "euroleague"):
+            continue
+        ts: float = 9e18
+        raw = str((g.ref or {}).get("date") or "")
+        if raw:
+            try:
+                ts = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                pass
+        if ts >= 9e17:                     # нет даты — берём время начала из строки
+            m = re.match(r"(\d{1,2}):(\d{2})", str(g.clock or ""))
+            if not m:
+                continue
+            now = datetime.datetime.now(utc)
+            ts = (now.replace(hour=int(m.group(1)), minute=int(m.group(2)),
+                              second=0, microsecond=0) - datetime.timedelta(hours=3)).timestamp()
+        out.append({
+            "ts": datetime.datetime.fromtimestamp(ts, utc),
+            "local": datetime.datetime.fromtimestamp(ts, msk),
+            "home": g.home, "away": g.away,
+            "state": {"live": "in", "post": "post"}.get(g.state, "pre"),
+            "league": g.league_ru, "sport": g.sport,
+        })
+    return out
+
+
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Матчи на сегодня по запросу."""
-    session: aiohttp.ClientSession = context.application.bot_data["http"]
+    """Матчи на сегодня: ESPN-лиги + КХЛ + Евролига, время МСК."""
+    app = context.application
+    state: BotState = app.bot_data["state"]
+    session: aiohttp.ClientSession = app.bot_data["http"]
+    games: list[dict] = []
     try:
         games = await fixtures.fetch_today(session)
     except Exception as e:
-        await update.message.reply_text(f"Не смог получить расписание: {e}")
+        log.warning("расписание: %s", e)
+    try:
+        games = games + _extra_fixtures(state)
+    except Exception:
+        log.exception("расписание: КХЛ/Евролига")
+    if not games:
+        await update.message.reply_text("Не смог получить расписание — попробуйте через минуту.")
         return
+    games.sort(key=lambda g: (fixtures.SPORT_ORDER.get(g["sport"], 9), g["local"]))
     await update.message.reply_text(_cut(fixtures.fixtures_text(games)), parse_mode="Markdown")
 
 

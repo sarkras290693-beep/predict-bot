@@ -147,6 +147,11 @@ BASKETBALL_LEAGUES: dict[str, dict] = {
 # Сколько лиг опрашивать параллельно (ESPN)
 LEAGUE_CONCURRENCY = 10
 
+# --- Евролига (баскетбол): открытый API Евролиги, ключи не нужны -----------
+EUROLEAGUE_ENABLED = True
+EUROLEAGUE_META = {"name": "Евролига", "avg_total": 160.0,
+                   "period_minutes": 10.0, "periods": 4}
+
 # --- Параметры модели хоккея (все периоды) --------------------------------
 NHL_AVG_TOTAL = 6.10        # средний тотал матча NHL
 KHL_AVG_TOTAL = 5.20        # средний тотал матча КХЛ
