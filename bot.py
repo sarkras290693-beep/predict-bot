@@ -2549,9 +2549,15 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
         return False
     state.mark(key)
     refs = await broadcast(app, text, meta)
+    mk = ""
+    if (meta or {}).get("market_price"):
+        e = (meta or {}).get("market_edge")
+        mk = f" · рынок {float(meta['market_price']):.2f}"
+        if e is not None:
+            mk += f" · запас {float(e) * 100:+.0f}%"
     _note(f"карточка {what} · {key} · постов {len(refs)}"
           f"{' · в канал' if (meta or {}).get('channel') else ' · только в личку'}"
-          f" · {(meta or {}).get('bet_text','')}")
+          f"{mk} · {(meta or {}).get('bet_text','')}")
     return True
 
 
