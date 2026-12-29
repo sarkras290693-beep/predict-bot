@@ -132,7 +132,7 @@ def fixtures_text(games: list[dict], limit: int = 38) -> str:
                      key=lambda kv: (SPORT_ORDER.get(kv[0][0], 9), -len(kv[1])))
     for (sport, league), items in ordered:
         if shown >= limit:
-            lines.append("…и ещё матчи — полный список командой /today")
+            lines.append("…и ещё матчи — показываем самые крупные лиги")
             break
         lines.append("")
         lines.append(f"{SPORT_EMOJI.get(sport, '🏆')} *{league}* · {len(items)}")
