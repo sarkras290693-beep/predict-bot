@@ -152,12 +152,21 @@ SOCCER_LEAGUES: dict[str, dict] = {
 BASKETBALL_LEAGUES: dict[str, dict] = {
     "nba": {"name": "NBA", "avg_total": 228.0, "period_minutes": 12.0, "periods": 4},
     "wnba": {"name": "WNBA", "avg_total": 160.0, "period_minutes": 10.0, "periods": 4},
-    "mens-college-basketball": {"name": "NCAA (муж.)", "avg_total": 146.0, "period_minutes": 20.0, "periods": 2},
-    "womens-college-basketball": {"name": "NCAA (жен.)", "avg_total": 136.0, "period_minutes": 10.0, "periods": 4},
     "nba-development": {"name": "G-Лига", "avg_total": 224.0, "period_minutes": 12.0, "periods": 4},
     "nbl": {"name": "NBL Австралии", "avg_total": 180.0, "period_minutes": 10.0, "periods": 4},
     "fiba": {"name": "FIBA", "avg_total": 158.0, "period_minutes": 10.0, "periods": 4},
 }
+
+# NCAA (мужской и женский колледж-баскетбол) выключен по просьбе владельца:
+# за ночь играет 60+ матчей, канал забивался колледж-баскетболом и тонул
+# футбол с хоккеем. Вернуть — поставить True (больше ничего менять не нужно).
+BASKETBALL_NCAA_ENABLED = False
+NCAA_LEAGUES: dict[str, dict] = {
+    "mens-college-basketball": {"name": "NCAA (муж.)", "avg_total": 146.0, "period_minutes": 20.0, "periods": 2},
+    "womens-college-basketball": {"name": "NCAA (жен.)", "avg_total": 136.0, "period_minutes": 10.0, "periods": 4},
+}
+if BASKETBALL_NCAA_ENABLED:
+    BASKETBALL_LEAGUES.update(NCAA_LEAGUES)
 
 # Сколько лиг опрашивать параллельно (ESPN)
 LEAGUE_CONCURRENCY = 10
