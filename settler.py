@@ -99,7 +99,9 @@ def evaluate(meta: dict, h: int, a: int) -> bool:
     if m == "both_min":
         return h >= line and a >= line
     if m == "goal_in_period":
-        return (h + a) > 0
+        # line — сколько голов в отрезке уже было к моменту прогноза:
+        # 0 значит «гол в отрезке», 3 значит «ещё хотя бы один»
+        return (h + a) > line
     if m == "btts":
         return h > 0 and a > 0
     if m == "hand_home":

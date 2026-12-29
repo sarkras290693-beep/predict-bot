@@ -1184,10 +1184,33 @@ def _grade(p: float, p_base: float, tilt: signals.Tilt, gap: float,
     return "C"
 
 
+def _sync_pick(pick: str, short: str, meta: Optional[dict]) -> tuple[str, str]:
+    """Привести подпись ставки к тому рынку, по которому считается итог.
+
+    Иначе получалось так: в карточке стояло «забьёт каждая команда», а итог
+    считался по тоталу 1.5 — человек видел одно, проверяли другое.
+    """
+    if not meta:
+        return pick, short
+    market = meta.get("market")
+    try:
+        line = float(meta.get("line") or 0)
+    except (TypeError, ValueError):
+        line = 0.0
+    text = (meta.get("bet_text") or "").strip()
+    if market in ("total_over", "total_under") and text:
+        word = "ТБ" if market == "total_over" else "ТМ"
+        return text, f"{word} {line:.1f}"
+    if market == "goal_in_period" and line > 0 and text:
+        return text, "ещё гол"
+    return pick, short
+
+
 def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
                      tilt: signals.Tilt, scored: float = 0.0,
                      meta_factory=None, mb: Optional[dict] = None,
-                     step: Optional[float] = None) -> tuple[list[dict], dict, str]:
+                     step: Optional[float] = None,
+                     preserve_market: bool = False) -> tuple[list[dict], dict, str]:
     """Пересчитывает линии под сигналы и контору, ставит оценку отбора (A/B/C).
 
     Правило по кэфу: всё, что ниже MIN_ODDS (1.50), не берём — ни в главной ставке,
@@ -1207,6 +1230,9 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
         mean = max(0.0, scored + max(0.0, mean - scored) * tilt.k)
 
     legs = (_under_legs if under else _ladder)(mean, sd, step, config.STAKE_RUB, discrete)
+    # линия ниже уже набранного = ставка выиграна заранее (или проиграна).
+    # Такие варианты выбрасываем: подписчику нельзя давать пустышку.
+    legs = [l for l in legs if float(l.get("line") or 0) > float(scored or 0)]
     # калибровка вида спорта: сжимаем уверенность, кэф пересчитываем от честной p
     if sport in config.SPORT_SHRINK:
         legs = [dict(l, p=_shrink(float(l["p"]), sport)) for l in legs]
@@ -1220,7 +1246,8 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
         cand_line = float(pick_meta.get("line") or 0)
         cand_p = (min(0.95, max(0.03, _prob_under(cand_line, mean, sd, discrete))) if under
                   else min(0.95, max(0.03, _prob_over(cand_line, mean, sd, discrete))))
-        if (1.0 / cand_p) >= MIN_ODDS - 1e-9:
+        if (1.0 / cand_p) >= MIN_ODDS - 1e-9 and (preserve_market
+                                                  or cand_line > float(scored or 0)):
             line, p_adj = cand_line, cand_p
     if line is None:
         target = 0.58 if under else 0.60
@@ -1229,6 +1256,19 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
         market = "total_under" if under else "total_over"
         if meta_factory is not None:
             pick_meta = meta_factory(line, p_adj, market)
+
+    if preserve_market and pick_meta:
+        # отрезок уже не пустой: оставляем выбранный рынок («ещё гол»), иначе
+        # бот подменял его тоталом, линия которого могла быть уже взята
+        p_adj = _shrink(float(pick_meta.get("p") or 0.0), sport)
+        gap = ((line - mean) if under else (mean - line)) / sd if sd > 0 else 0.0
+        grade = _grade(p_adj, _shrink(p_base, sport), tilt, gap, mb, under, sport)
+        pick_meta = dict(pick_meta, p=p_adj, legs=legs, stake=config.STAKE_RUB,
+                         grade=grade, signals=(tilt.note if tilt.ok else ""),
+                         exp=round(float(mean), 2), sd=round(float(sd), 2),
+                         tilt=round(tilt.k, 2) if tilt.ok else 1.0,
+                         odds=round(1.0 / p_adj, 2) if p_adj > 0.02 else 0.0)
+        return legs, pick_meta, grade
 
     p_adj = _shrink(p_adj, sport)
     p_base = _shrink(p_base, sport)
@@ -1830,18 +1870,25 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
         total_label = f"тотал {gen} больше 1.5"
         p_total = f.p_over_1_5
     goal_label = f"ещё гол до конца {gen}" if f.scored else f"гол в {prep}"
+    if not sum(gp or (0, 0)):          # «обе забросят» — только пока период пустой
+        cands_btts = ("забьёт каждая команда", f.p_btts, "ОЗ",
+                      _mk_meta(g, "hockey", period, gen, "btts", 0.5,
+                               "забьёт каждая команда", f.p_btts))
+    else:
+        cands_btts = None
 
     cands = [
         (total_label, p_total, f"ТБ {f.scored + 1.5:.1f}" if f.scored else "ТБ 1.5",
          _mk_meta(g, "hockey", period, gen, "total_over",
                   f.scored + 1.5 if f.scored else 1.5, total_label, p_total)),
         (goal_label, p_any, "",
-         _mk_meta(g, "hockey", period, gen, "goal_in_period", 0.5, goal_label, p_any)),
-        ("забьёт каждая команда", f.p_btts, "ОЗ",
-         _mk_meta(g, "hockey", period, gen, "btts", 0.5, "забьёт каждая команда", f.p_btts)),
+         _mk_meta(g, "hockey", period, gen, "goal_in_period", sum(gp or (0, 0)),
+                  goal_label, p_any)),
         ("гол в ближ. 5 мин", f.p_goal_next_5, "",
          _mk_meta(g, "hockey", period, gen, "goal_next5", 0.5, "гол в ближ. 5 мин", f.p_goal_next_5)),
     ]
+    if cands_btts:
+        cands.insert(2, cands_btts)
     # вероятности хоккея сжимаем по калибровке: и выбор ставки, и кэфы — от честной p
     hfloor = max(config.MIN_P_CARD, float(config.SPORT_MIN_P.get("hockey", 0.0)))  # 0.36 в режиме покрытия
     shrunk = []
@@ -1898,10 +1945,8 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
         (total_label, p_total, f"ТБ {scored + 1.5:.1f}",
          _mk_meta(g, "hockey", period, gen, "total_over", scored + 1.5, total_label, p_total)),
         (f"ещё гол до конца {gen}", p_any, "",
-         _mk_meta(g, "hockey", period, gen, "goal_in_period", 0.5,
+         _mk_meta(g, "hockey", period, gen, "goal_in_period", scored,
                   f"ещё гол до конца {gen}", p_any)),
-        ("забьёт каждая команда", f.p_btts, "ОЗ",
-         _mk_meta(g, "hockey", period, gen, "btts", 0.5, "забьёт каждая команда", f.p_btts)),
     ]
     pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
@@ -1916,12 +1961,7 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
         meta_factory=lambda line, p, market="total_over": _mk_meta(
             g, "hockey", period, gen, market, line,
             f"тотал {gen} {'меньше' if market == 'total_under' else 'больше'} {line:.1f}", p))
-    if pick_meta and pick_meta.get("market") == "total_under":
-        pick = pick_meta.get("bet_text") or ""
-        short = f"ТМ {float(pick_meta.get('line') or 0):.1f}"
-    elif not pick and pick_meta:
-        pick = pick_meta.get("bet_text") or ""
-        short = f"ТБ {float(pick_meta.get('line') or 0):.1f}"
+    pick, short = _sync_pick(pick, short, pick_meta)
     p_pick = float((pick_meta or {}).get("p") or p_pick)
     lines += _pick_block(pick, p_pick, short, alts)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
@@ -2002,12 +2042,9 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
             g, "basketball", period, gen, market, line,
             f"тотал {gen} {'меньше' if market == 'total_under' else 'больше'} {line:.1f}"
             f" (обе команды вместе)", p))
-    if pick_meta and pick_meta.get("market") == "total_under":
-        pick = pick_meta.get("bet_text") or ""
-        short = f"ТМ {float(pick_meta.get('line') or 0):.1f} (сумма двух)"
-    elif not pick and pick_meta:
-        pick = pick_meta.get("bet_text") or ""
-        short = f"ТБ {float(pick_meta.get('line') or 0):.1f} (сумма двух)"
+    pick, short = _sync_pick(pick, short, pick_meta)
+    if short.startswith(("ТБ", "ТМ")):
+        short += " (сумма двух)"
     p_pick = float((pick_meta or {}).get("p") or p_pick)
     lines += _pick_block(pick, p_pick, short, alts)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
@@ -2062,17 +2099,28 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float,
                   f"{g.home} {score} {g.away}", [_lead_line(g)])
 
     p_any_rem = 1 - math.exp(-max(0.0, f.exp_remaining))
-    total_label = f"тотал {half}-го тайма больше 1.5"
-    goal_label = f"ещё гол до конца тайма" if f.scored else f"гол в {h_prep} тайме"
+    # Если в тайме уже забито, ставки «гол в тайме» и «тотал больше 1.5» выиграны
+    # заранее — это пустышка, а не прогноз (29.12 такая карточка вышла при 4:0 и
+    # трёх голах во 2-м тайме). Сдвигаем линии на уже забитое: играем «ещё гол»
+    # и «ещё минимум два гола до конца тайма».
+    scored_now = int(f.scored or 0)
+    rem = max(0.0, f.exp_remaining)
+    p_two_more = 1 - math.exp(-rem) * (1 + rem)      # P(ещё минимум два гола)
+    total_line = scored_now + 1.5
+    p_total = p_two_more if scored_now else f.p_over_1_5
+    total_label = f"тотал {half}-го тайма больше {total_line:.1f}"
+    goal_label = "ещё гол до конца тайма" if scored_now else f"гол в {h_prep} тайме"
     hl = f"{half}-го тайма"
     cands = [
-        (total_label, f.p_over_1_5, "ТБ 1.5",
-         _mk_meta(g, "soccer", half, hl, "total_over", 1.5, total_label, f.p_over_1_5)),
+        (total_label, p_total, f"ТБ {total_line:.1f}",
+         _mk_meta(g, "soccer", half, hl, "total_over", total_line, total_label, p_total)),
         (goal_label, p_any_rem, "",
-         _mk_meta(g, "soccer", half, hl, "goal_in_period", 0.5, goal_label, p_any_rem)),
-        ("забьёт каждая команда", f.p_btts, "ОЗ",
-         _mk_meta(g, "soccer", half, hl, "btts", 0.5, "забьёт каждая команда", f.p_btts)),
+         _mk_meta(g, "soccer", half, hl, "goal_in_period", scored_now, goal_label, p_any_rem)),
     ]
+    if not scored_now:      # «обе забьют» в тайме осмысленно, только пока 0
+        cands.append(("забьёт каждая команда", f.p_btts, "ОЗ",
+                      _mk_meta(g, "soccer", half, hl, "btts", 0.5,
+                               "забьёт каждая команда", f.p_btts)))
     pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
 
@@ -2083,13 +2131,9 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float,
         meta_factory=lambda line, p, market="total_over": _mk_meta(
             g, "soccer", half, hl, market, line,
             f"тотал {half}-го тайма {'меньше' if market == 'total_under' else 'больше'} {line:.1f}",
-            p))
-    if pick_meta and pick_meta.get("market") == "total_under":
-        pick = pick_meta.get("bet_text") or ""
-        short = f"ТМ {float(pick_meta.get('line') or 0):.1f}"
-    elif not pick and pick_meta:
-        pick = pick_meta.get("bet_text") or ""
-        short = f"ТБ {float(pick_meta.get('line') or 0):.1f}"
+            p),
+        preserve_market=bool(scored_now))
+    pick, short = _sync_pick(pick, short, pick_meta)
     p_pick = float((pick_meta or {}).get("p") or p_pick)
     lines += _pick_block(pick, p_pick, short, alts)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
@@ -2117,9 +2161,8 @@ def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
     cands = [(total_label, f.p_over_1_5, f"ТБ {f.scored + 1.5:.1f}",
               _mk_meta(g, "soccer", half, hl, "total_over", f.scored + 1.5, total_label, f.p_over_1_5)),
              ("ещё гол до конца тайма", p_any_rem, "",
-              _mk_meta(g, "soccer", half, hl, "goal_in_period", 0.5, "ещё гол до конца тайма", p_any_rem)),
-             ("забьёт каждая команда", f.p_btts, "ОЗ",
-              _mk_meta(g, "soccer", half, hl, "btts", 0.5, "забьёт каждая команда", f.p_btts))]
+              _mk_meta(g, "soccer", half, hl, "goal_in_period", int(f.scored or 0),
+                       "ещё гол до конца тайма", p_any_rem))]
     pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
     score = g.score_str.replace(":", " : ")
@@ -2821,6 +2864,13 @@ async def _apply_market(app: Application, meta: dict) -> Optional[float]:
     period = meta.get("period")
     line = meta.get("line")
     if market in _PERIOD_MARKET:
+        # «ещё гол» при уже забитых — это не тотал 0.5 периода: такой цены мы
+        # не знаем и выдумывать не будем, пусть остаётся честное «по модели»
+        try:
+            if float(meta.get("line") or 0) > 0:
+                return None
+        except (TypeError, ValueError):
+            pass
         kind, line, side = _PERIOD_MARKET[market]
     elif market in ("total_over", "total_under"):
         kind, side = "total", ("over" if market == "total_over" else "under")
@@ -3723,7 +3773,15 @@ def _prematch_text(p: "prematch.Pick") -> str:
     icon = {"hockey": "🏒", "basketball": "🏀"}.get(p.sport, "⚽")
     msk = datetime.datetime.fromtimestamp(p.start_ts, datetime.timezone.utc) \
         + datetime.timedelta(hours=3)
-    when = msk.strftime("%H:%M МСК") if p.start_ts > 0 else "сегодня"
+    now_msk = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)
+    if p.start_ts <= 0:
+        when = "сегодня"
+    elif msk.date() == now_msk.date():
+        when = msk.strftime("%H:%M МСК")
+    elif msk.date() == (now_msk + datetime.timedelta(days=1)).date():
+        when = msk.strftime("завтра, %H:%M МСК")     # матч уже после полуночи
+    else:
+        when = msk.strftime("%d.%m, %H:%M МСК")
     stake = float(config.STAKE_RUB)
     payout = stake * p.price
     lines = [
