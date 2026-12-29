@@ -213,7 +213,8 @@ class BotState:
         if self.cards.pop(key, None) is not None:
             _save_json(config.DATA_DIR / "cards.json", self.cards)
 
-    def register_result(self, meta: dict, won: bool, ts: Optional[float] = None) -> None:
+    def register_result(self, meta: dict, won: bool, ts: Optional[float] = None,
+                        push: bool = False) -> None:
         epoch = float(self.stats.get("epoch") or 0.0)
         if epoch and ts and float(ts) < epoch:
             return          # карточка открыта до отсечки — в новую статистику не идёт
@@ -221,7 +222,7 @@ class BotState:
         days = self.stats.setdefault("pre_days" if is_pre else "days", {})
         day_key = settler.day_key()
         day = days.get(day_key) or settler.empty_day()
-        days[day_key] = settler.add_result(day, meta, won)
+        days[day_key] = settler.add_result(day, meta, won, push)
         # построчная история: по ней считаются калибровка, рынки и автобан
         p = float(meta.get("p") or 0.0)
         rows = self.stats.setdefault("results", [])
@@ -234,7 +235,7 @@ class BotState:
                                     if float(meta.get("market_price") or 0.0) > 1.0
                                     else ((1.0 / p) if p > 0.02 else 1.0)), 3),
                      "edge": round(float(meta.get("market_edge") or 0.0), 4),
-                     "pre": is_pre, "won": bool(won),
+                     "pre": is_pre, "won": bool(won), "push": bool(push),
                      # ключ карточки и признак реальной цены: без них нельзя
                      # ни дедуплицировать историю, ни посчитать настоящие деньги
                      "key": meta.get("card_key"),
@@ -581,11 +582,12 @@ async def _soccer_period_points(app: Application, g: Game, half: int) -> Optiona
 
 
 def _register_card_result(state: BotState, meta: dict, won: bool, total: int,
-                          ts: Optional[float] = None, key: str = "") -> None:
+                          ts: Optional[float] = None, key: str = "",
+                          push: bool = False) -> None:
     """Записать в статистику основную ставку и каждую линию «лестницы»."""
     if key:
         meta = dict(meta, card_key=key)
-    state.register_result(meta, won, ts)
+    state.register_result(meta, won, ts, push)
     for leg in (meta.get("legs") or []):
         leg_line = float(leg.get("line") or 0)
         leg_meta = dict(meta, market="total_over", line=leg_line,
@@ -593,7 +595,8 @@ def _register_card_result(state: BotState, meta: dict, won: bool, total: int,
                         bet_text=f"тотал {meta.get('period_label') or 'отрезка'} "
                                  f"больше {leg_line:.1f} ({leg.get('name', '')})")
         try:
-            state.register_result(leg_meta, total > leg_line, ts)
+            state.register_result(leg_meta, total > leg_line, ts,
+                                  total == leg_line)
         except Exception:
             log.exception("статистика линии %s", leg.get("name"))
 
@@ -715,15 +718,17 @@ async def _settle_by_summary(app: Application, state: "BotState", key: str, card
     if pts is None:
         return False
     h, a = int(pts[0]), int(pts[1])
-    won = settler.evaluate(meta, h, a)
-    tail = settler.result_line(meta, h, a, won)
-    short_tail = settler.short_result_line(meta, h, a, won)
+    res = settler.result_of(meta, h, a)      # None — возврат по целой линии
+    won, push = (res is True), (res is None)
+    tail = settler.result_line(meta, h, a, won, push)
+    short_tail = settler.short_result_line(meta, h, a, won, push)
     if not await _append_itog(app, card, tail, key, short_tail):
         return False           # попробуем на следующем скане
-    _register_card_result(state, meta, won, h + a, card.get("ts"), key)
+    _register_card_result(state, meta, won, h + a, card.get("ts"), key, push)
     state.drop_card(key)
     _note(f"итог по протоколу · {key} · {h}:{a} · "
-          f"{'зашло' if won else 'не зашло'}" + (" · прематч" if is_pre else ""))
+          f"{'возврат' if push else ('зашло' if won else 'не зашло')}"
+          + (" · прематч" if is_pre else ""))
     log.info("итог по протоколу: %s — %d:%d", key, h, a)
     return True
 
@@ -751,12 +756,13 @@ async def _settle_soccer_by_summary(app: Application, state: "BotState", key: st
     if not pts:
         return False
     h, a = int(pts[0]), int(pts[1])
-    won = settler.evaluate(meta, h, a)
-    tail = settler.result_line(meta, h, a, won)
-    short_tail = settler.short_result_line(meta, h, a, won)
+    res = settler.result_of(meta, h, a)
+    won, push = (res is True), (res is None)
+    tail = settler.result_line(meta, h, a, won, push)
+    short_tail = settler.short_result_line(meta, h, a, won, push)
     if not await _append_itog(app, card, tail, key, short_tail):
         return True          # попробуем в следующий раз
-    _register_card_result(state, meta, won, h + a, card.get("ts"), key)
+    _register_card_result(state, meta, won, h + a, card.get("ts"), key, push)
     state.drop_card(key)
     log.info("итог по протоколу: %s — %d:%d", key, h, a)
     return True
@@ -888,18 +894,21 @@ async def _settle_corners(app: Application) -> None:
         ch = int(hs["stats"].get("wonCorners") or 0)
         ca = int(as_["stats"].get("wonCorners") or 0)
         total = ch + ca
-        won = settler.evaluate(meta, ch, ca)
+        res = settler.result_of(meta, ch, ca)
+        won, push = (res is True), (res is None)
         p = float(meta.get("p") or 0)
         odds = (1.0 / p) if p > 0.02 else 0.0
-        money = (config.STAKE_RUB * (odds - 1)) if won else -config.STAKE_RUB
+        money = 0.0 if push else ((config.STAKE_RUB * (odds - 1)) if won else -config.STAKE_RUB)
+        head = "↩️ *ВОЗВРАТ*" if push else ("✅ *ЗАШЛО*" if won else "❌ *НЕ ЗАШЛО*")
         tail = ("\n\n" + SEP + "\n"
                 f"📊 *ИТОГ · угловые*: {ch}:{ca} = {total} угловых\n"
-                f"{'✅ *ЗАШЛО*' if won else '❌ *НЕ ЗАШЛО*'} — {meta.get('bet_text')}\n"
-                f"💵 {'+' if won else '−'}{_money(abs(money))} при ставке {_money(config.STAKE_RUB)}")
-        short_tail = settler.short_result_line(meta, ch, ca, won)
+                f"{head} — {meta.get('bet_text')}\n"
+                f"💵 {'0' if push else ('+' if won else '−')}{_money(abs(money))} "
+                f"при ставке {_money(config.STAKE_RUB)}")
+        short_tail = settler.short_result_line(meta, ch, ca, won, push)
         if not await _append_itog(app, card, tail, key, short_tail):
             continue
-        _register_card_result(state, meta, won, total, card.get("ts"), key)
+        _register_card_result(state, meta, won, total, card.get("ts"), key, push)
         state.drop_card(key)
         log.info("итог угловых: %s — %d:%d", key, ch, ca)
 
@@ -939,15 +948,17 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
             if g.state != "post" or g.home_score is None or g.away_score is None:
                 continue
             h0, a0 = int(g.home_score), int(g.away_score)
-            won0 = settler.evaluate(meta, h0, a0)
-            tail0 = settler.result_line(meta, h0, a0, won0)
-            short0 = settler.short_result_line(meta, h0, a0, won0)
+            res0 = settler.result_of(meta, h0, a0)     # None — возврат (целая линия)
+            won0, push0 = (res0 is True), (res0 is None)
+            tail0 = settler.result_line(meta, h0, a0, won0, push0)
+            short0 = settler.short_result_line(meta, h0, a0, won0, push0)
             if not await _append_itog(app, card, tail0, key, short0):
                 continue
-            _register_card_result(state, meta, won0, h0 + a0, card.get("ts"), key)
+            _register_card_result(state, meta, won0, h0 + a0, card.get("ts"), key, push0)
             state.drop_card(key)
-            _note(f"итог прематч · {key} · {h0}:{a0} · {'зашло' if won0 else 'не зашло'}")
-            log.info("итог прематч: %s — %s (%d:%d)", key, "зашло" if won0 else "не зашло", h0, a0)
+            word0 = "возврат" if push0 else ("зашло" if won0 else "не зашло")
+            _note(f"итог прематч · {key} · {h0}:{a0} · {word0}")
+            log.info("итог прематч: %s — %s (%d:%d)", key, word0, h0, a0)
             continue
         final = settler.period_is_final(g, period)
         if not final and meta.get("sport") == "hockey" \
@@ -973,15 +984,17 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
         if pts is None:
             continue  # разбивки по отрезкам ещё нет — закроем на следующем скане
         h, a = pts
-        won = settler.evaluate(meta, h, a)
-        tail = settler.result_line(meta, h, a, won)
-        short_tail = settler.short_result_line(meta, h, a, won)
+        res = settler.result_of(meta, h, a)
+        won, push = (res is True), (res is None)
+        tail = settler.result_line(meta, h, a, won, push)
+        short_tail = settler.short_result_line(meta, h, a, won, push)
         if not await _append_itog(app, card, tail, key, short_tail):
             continue          # не смогли обновить посты — попробуем на следующем скане
-        _register_card_result(state, meta, won, h + a, card.get("ts"), key)
+        _register_card_result(state, meta, won, h + a, card.get("ts"), key, push)
         state.drop_card(key)
-        _note(f"итог лайв · {key} · {h}:{a} · {'зашло' if won else 'не зашло'}")
-        log.info("итог: %s — %s (%d:%d)", key, "зашло" if won else "не зашло", h, a)
+        word = "возврат" if push else ("зашло" if won else "не зашло")
+        _note(f"итог лайв · {key} · {h}:{a} · {word}")
+        log.info("итог: %s — %s (%d:%d)", key, word, h, a)
 
 
 # ---------------------------------------------------------------------------
@@ -2376,6 +2389,8 @@ def _bands_calib(state: "BotState") -> dict[str, list[tuple[float, float]]]:
     q = _qepoch(state)
     rows: dict[str, list[dict]] = {}
     for r in state.stats.get("results") or []:
+        if r.get("push"):
+            continue
         if float(r.get("ts") or 0.0) < q:
             continue
         if not (0.02 < float(r.get("p") or 0.0) < 1.0):
@@ -2428,6 +2443,8 @@ def _sport_quality(state: "BotState") -> dict[str, tuple[int, float]]:
     q = _qepoch(state)
     agg: dict[str, list[float]] = {}
     for r in state.stats.get("results") or []:
+        if r.get("push"):
+            continue
         if float(r.get("ts") or 0.0) < q:
             continue
         a = agg.setdefault(r.get("sport") or "?", [0.0, 0.0, 0.0])
@@ -2460,6 +2477,8 @@ def _pre_calib(state: BotState) -> dict[str, float]:
     q = _qepoch(state)
     rows: dict[str, list[dict]] = {}
     for r in state.stats.get("results") or []:
+        if r.get("push"):
+            continue           # возврат — не проверка калибровки
         if not r.get("pre"):
             continue
         if float(r.get("ts") or 0.0) < q:
@@ -2504,6 +2523,8 @@ def _auto_calib(state: BotState) -> dict[str, float]:
     q = _qepoch(state)
     rows: dict[str, list[dict]] = {}
     for r in state.stats.get("results") or []:
+        if r.get("push"):
+            continue
         if r.get("pre"):
             continue               # предматч считаем отдельно: другая механика
         if float(r.get("ts") or 0.0) < q:
@@ -2573,6 +2594,8 @@ def _bans(state: BotState) -> set:
     q = _qepoch(state)
     agg: dict[tuple[str, str], list[float]] = {}
     for r in state.stats.get("results") or []:
+        if r.get("push"):
+            continue
         if float(r.get("ts") or 0.0) < q:
             continue
         key = (r.get("sport") or "?", r.get("market") or "?")
@@ -3040,14 +3063,17 @@ async def settle_tennis_cards(app: Application, matches: list) -> None:
         p1_total = sum(g[0] for g in m.sets)
         p2_total = sum(g[1] for g in m.sets)
         total = p1_total + p2_total
-        won = total > float(meta.get("line") or 0)
-        tail = settler.result_line(meta, p1_total, p2_total, won)
-        short_tail = settler.short_result_line(meta, p1_total, p2_total, won)
+        line_t = float(meta.get("line") or 0)
+        push = total == line_t                       # целая линия — возврат
+        won = total > line_t
+        tail = settler.result_line(meta, p1_total, p2_total, won, push)
+        short_tail = settler.short_result_line(meta, p1_total, p2_total, won, push)
         if not await _append_itog(app, card, tail, key, short_tail):
             continue
-        _register_card_result(state, meta, won, total, card.get("ts"), key)
+        _register_card_result(state, meta, won, total, card.get("ts"), key, push)
         state.drop_card(key)
-        log.info("итог теннис: %s — %s (%d геймов)", key, "зашло" if won else "не зашло", total)
+        log.info("итог теннис: %s — %s (%d геймов)", key,
+                 "возврат" if push else ("зашло" if won else "не зашло"), total)
 
 
 async def handle_soccer(app: Application, g: Game) -> None:

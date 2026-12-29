@@ -109,13 +109,51 @@ def evaluate(meta: dict, h: int, a: int) -> bool:
     return False
 
 
+def result_of(meta: dict, h: int, a: int) -> Optional[bool]:
+    """Итог ставки в трёх значениях: True — зашло, False — мимо, None — возврат.
+
+    Возврат (push) бывает там, где линия целая: тотал 227 очков при ровно 227,
+    фора 0 при ничьей, ИТ 5 при ровно 5. Такой исход не прибыль и не убыток —
+    ставка возвращается целиком, и в статистике он не должен выглядеть как
+    проигрыш (раньше именно так и было, из-за этого форы в прематче врали).
+    """
+    m = meta.get("market")
+    line = float(meta.get("line") or 0.0)
+    total = h + a
+    if m == "total_over":
+        if total == line:
+            return None
+        return total > line
+    if m == "total_under":
+        if total == line:
+            return None
+        return total < line
+    if m == "it_home_over":
+        if h == line:
+            return None
+        return h > line
+    if m == "it_away_over":
+        if a == line:
+            return None
+        return a > line
+    if m == "hand_home":
+        if h + line == a:
+            return None
+        return h + line > a
+    if m == "hand_away":
+        if a + line == h:
+            return None
+        return a + line > h
+    return evaluate(meta, h, a)
+
+
 def _rub(v: float) -> str:
     """Сумма в рублях с пробелами и знаком."""
     sign = "+" if v >= 0 else "−"
     return sign + f"{abs(v):,.0f}".replace(",", " ") + " ₽"
 
 
-def short_result_line(meta: dict, h: int, a: int, won: bool) -> str:
+def short_result_line(meta: dict, h: int, a: int, won: bool, push: bool = False) -> str:
     """Короткий итог для подписчиков: одна строка вместо блока на 10 строк."""
     sport = meta.get("unit") or meta.get("sport", "")
     total = h + a
@@ -131,19 +169,21 @@ def short_result_line(meta: dict, h: int, a: int, won: bool) -> str:
     p = float(meta.get("p") or 0.0)
     odds = (1.0 / p) if p > 0.02 else 0.0
     stake = float(meta.get("stake") or 0.0)
-    if won and odds:
+    if push:
+        money = f"*ставка вернулась ({stake:,.0f} ₽)*".replace(",", " ")
+    elif won and odds:
         money = f"*+{_rub(stake * (odds - 1.0)).lstrip('+')}*"
     elif won:
         money = "*зашло*"
     else:
         money = f"*−{stake:,.0f} ₽*".replace(",", " ")
-    head = "✅ *ЗАШЛО*" if won else "❌ *МИМО*"
+    head = "↩️ *ВОЗВРАТ*" if push else ("✅ *ЗАШЛО*" if won else "❌ *МИМО*")
     title = meta.get("period_label") or "отрезка"
     head_line = "🏁 *ИТОГ МАТЧА*" if title in ("матча", "матч") else f"🏁 *ИТОГ · {title}*"
     return "\n".join([SEP2, head_line, f"{head} · {detail} · {money}"])
 
 
-def result_line(meta: dict, h: int, a: int, won: bool) -> str:
+def result_line(meta: dict, h: int, a: int, won: bool, push: bool = False) -> str:
     """Итог, который дописывается в пост после окончания отрезка."""
     sport = meta.get("sport", "")
     if meta.get("unit"):                     # «угловые» считаем своими словами
@@ -165,12 +205,15 @@ def result_line(meta: dict, h: int, a: int, won: bool) -> str:
     p = float(meta.get("p") or 0)
     price = float(meta.get("market_price") or 0)
     odds = price if price > 1.0 else ((1.0 / p) if p > 0.02 else 0.0)
-    mark = f"✅ *ЗАШЛО* — {bet}" if won else f"❌ *НЕ ЗАШЛО* — {bet}"
+    mark = ("↩️ *ВОЗВРАТ* — ставка вернулась целиком" if push
+            else (f"✅ *ЗАШЛО* — {bet}" if won else f"❌ *НЕ ЗАШЛО* — {bet}"))
 
     legs = meta.get("legs") or []
     if not legs:
         stake = float(meta.get("stake") or 1500.0)
-        if won and odds:
+        if push:
+            money = f"💵 ставка {_rub(stake).lstrip('+')} вернулась — ни прибыли, ни убытка"
+        elif won and odds:
             money = f"💵 кф {odds:.2f} → *+{_rub(stake * (odds - 1.0)).lstrip('+')}*"
         elif won:
             money = "💵 ставка зашла"
@@ -215,13 +258,17 @@ def day_key(ts: float | None = None) -> str:
 
 
 def empty_day() -> dict:
-    return {"cards": 0, "won": 0, "lost": 0, "staked": 0.0,
+    return {"cards": 0, "won": 0, "lost": 0, "push": 0, "staked": 0.0,
             "returned": 0.0, "odds_sum": 0.0,
             "by_sport": {}}
 
 
-def add_result(day: dict, meta: dict, won: bool) -> dict:
-    """Добавить результат в дневную статистику (флэт: 1 единица на ставку)."""
+def add_result(day: dict, meta: dict, won: bool, push: bool = False) -> dict:
+    """Добавить результат в дневную статистику (флэт: 1 единица на ставку).
+
+    push=True — возврат: ставка возвращается целиком, в «зашло» и «мимо» не идёт,
+    в ROI учитывается как 1.0 возврата (то есть нулевой результат).
+    """
     p = float(meta.get("p") or 0.0)
     # считаем по реальной цене, если она известна: ROI должен быть про то,
     # что реально платят, а не про расчётную цифру модели
@@ -232,7 +279,10 @@ def add_result(day: dict, meta: dict, won: bool) -> dict:
     d["cards"] += 1
     d["staked"] += 1.0
     d["odds_sum"] += odds
-    if won:
+    if push:
+        d["push"] = int(d.get("push") or 0) + 1
+        d["returned"] += 1.0            # ставка вернулась — ноль, не убыток
+    elif won:
         d["won"] += 1
         d["returned"] += odds
     else:
@@ -241,7 +291,10 @@ def add_result(day: dict, meta: dict, won: bool) -> dict:
         sport, {"cards": 0, "won": 0, "staked": 0.0, "returned": 0.0})
     sp["cards"] += 1
     sp["staked"] += 1.0
-    if won:
+    if push:
+        sp["push"] = int(sp.get("push") or 0) + 1
+        sp["returned"] += 1.0
+    elif won:
         sp["won"] += 1
         sp["returned"] += odds
     # отдельно считаем качество отбора: видно, какие оценки реально заходят
@@ -250,7 +303,10 @@ def add_result(day: dict, meta: dict, won: bool) -> dict:
         grade, {"cards": 0, "won": 0, "staked": 0.0, "returned": 0.0})
     bg["cards"] += 1
     bg["staked"] += 1.0
-    if won:
+    if push:
+        bg["push"] = int(bg.get("push") or 0) + 1
+        bg["returned"] += 1.0
+    elif won:
         bg["won"] += 1
         bg["returned"] += odds
     # разрез по рынкам: сразу видно, какой рынок течёт (тотал, победитель отрезка…)
@@ -259,17 +315,21 @@ def add_result(day: dict, meta: dict, won: bool) -> dict:
         mk, {"cards": 0, "won": 0, "staked": 0.0, "returned": 0.0})
     bm["cards"] += 1
     bm["staked"] += 1.0
-    if won:
+    if push:
+        bm["push"] = int(bm.get("push") or 0) + 1
+        bm["returned"] += 1.0
+    elif won:
         bm["won"] += 1
         bm["returned"] += odds
     # калибровка: заявляли p, сколько реально зашло — по корзинам вероятности
     bucket = ("0.50-0.55" if p < 0.55 else "0.55-0.60" if p < 0.60 else
               "0.60-0.65" if p < 0.65 else "0.65+")
-    bp = d.setdefault("by_p", {}).setdefault(bucket, {"cards": 0, "won": 0, "p_sum": 0.0})
-    bp["cards"] += 1
-    bp["p_sum"] += p
-    if won:
-        bp["won"] += 1
+    if not push:          # возврат не проверяет калибровку — в корзину не идёт
+        bp = d.setdefault("by_p", {}).setdefault(bucket, {"cards": 0, "won": 0, "p_sum": 0.0})
+        bp["cards"] += 1
+        bp["p_sum"] += p
+        if won:
+            bp["won"] += 1
     return d
 
 
@@ -279,6 +339,7 @@ def merge_days(days: dict) -> dict:
         total["cards"] += d.get("cards", 0)
         total["won"] += d.get("won", 0)
         total["lost"] += d.get("lost", 0)
+        total["push"] = int(total.get("push") or 0) + int(d.get("push") or 0)
         total["staked"] += d.get("staked", 0.0)
         total["returned"] += d.get("returned", 0.0)
         total["odds_sum"] += d.get("odds_sum", 0.0)
@@ -329,7 +390,8 @@ def breakdown_text(results: list, epoch: float = 0.0, title: str = "РАЗБОР
     Считается по построчной истории результатов, поэтому видно не только
     «зашло / не зашло», но и расхождение с обещанной вероятностью.
     """
-    rows = [r for r in (results or []) if float(r.get("ts") or 0.0) >= float(epoch or 0.0)]
+    rows = [r for r in (results or [])
+            if float(r.get("ts") or 0.0) >= float(epoch or 0.0) and not r.get("push")]
     if not rows:
         return "📊 Закрытых прогнозов пока нет — разбирать нечего."
     n_all = len(rows)
@@ -431,12 +493,14 @@ def summary_text(days: dict, title: str = "ИТОГИ ДНЯ", epoch: float = 0.
         avg_odds = d["odds_sum"] / max(1, d["cards"])
         r = roi(d)
         arrow = "🟢" if r >= 0 else "🔴"
-        return [
-            f"✅ Зашло: *{d['won']}* ┃ ❌ Мимо: *{d['lost']}*",
+        out = [
+            f"✅ Зашло: *{d['won']}* ┃ ❌ Мимо: *{d['lost']}*"
+            + (f" ┃ ↩️ Возвраты: *{int(d.get('push') or 0)}*" if d.get("push") else ""),
             f"🎯 Проходимость: *{winrate(d):.0f}%*",
             f"{arrow} ROI: *{r:+.1f}%* (флэт 1 ед.)",
             f"📈 Средний кф: ~{avg_odds:.2f}",
         ]
+        return out
 
     dd, mm = today[8:10], today[5:7]
     lines = [f"📊 *{title}*", SEP2]
