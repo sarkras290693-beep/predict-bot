@@ -2071,7 +2071,8 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float,
     smean = _seg_mean(f, "soccer")
     ssd = _total_sd(f, "soccer")
     lines += _calc_block(_selection_line(pick_meta) + _market_line(mb) + [
-        f"Ждём голов в {h_prep} тайме: {f.exp_goals:.2f}",
+        f"Ждём голов в {h_prep} тайме: {f.exp_goals:.2f} "
+        f"(из них за оставшееся время: {f.exp_remaining:.2f})",
         f"Гол в тайме: {pct(f.p_any_goal)}",
         f"Тотал тайма > 1.5: {pct(_prob_over(1.5, smean, ssd, True))} · "
         f"< 1.5: {pct(_prob_under(1.5, smean, ssd, True))}",
@@ -2102,8 +2103,13 @@ def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
     legs = _ladder(_seg_mean(f, "soccer"), _total_sd(f, "soccer"), 0.5, config.STAKE_RUB)
     if pick_meta:
         pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
+        # «ждём 1.1 гола» относится к ОСТАВШЕМУСЯ времени, а не ко всему тайму:
+        # без пояснения строка «уже 0, ждём 1.1» выглядела как противоречие
+        h_prep = "1-м" if half == 1 else "2-м"
+        rem_secs = _period_remaining_secs(g)
+        rem_txt = f", осталось ~{max(1, int(rem_secs // 60))} мин" if rem_secs else ""
         _enrich(pick_meta, None, f.exp_remaining,
-                f"в {h} тайме уже {int(f.scored)}")
+                f"в {h_prep} тайме уже {int(f.scored)}{rem_txt}")
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
                            under=((pick_meta or {}).get("market") == "total_under"))
     lines += _calc_block([
