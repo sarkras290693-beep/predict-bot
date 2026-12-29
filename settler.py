@@ -303,6 +303,108 @@ SPORT_RU = {"basketball": "🏀 баскетбол", "hockey": "🏒 хокке�
              "tennis": "🎾 теннис"}
 
 
+SPORT_MARKET_RU = {
+    "basketball:total_over": "🏀 тотал больше", "basketball:total_under": "🏀 тотал меньше",
+    "basketball:home_more": "🏀 хозяева больше", "basketball:away_more": "🏀 гости больше",
+    "basketball:it_home_over": "🏀 ИТБ хозяев", "basketball:it_away_over": "🏀 ИТБ гостей",
+    "soccer:total_over": "⚽ тотал больше", "soccer:total_under": "⚽ тотал меньше",
+    "soccer:goal_in_period": "⚽ гол в отрезке", "soccer:btts": "⚽ обе забьют",
+    "hockey:total_over": "🏒 тотал больше", "hockey:total_under": "🏒 тотал меньше",
+    "hockey:goal_in_period": "🏒 гол в периоде", "hockey:btts": "🏒 обе забросят",
+    "corners:total_over": "🚩 угловые больше", "corners:total_under": "🚩 угловые меньше",
+    "tennis:total_over": "🎾 геймы больше",
+}
+
+
+def _share_line(won: int, n: int, claim: float) -> str:
+    """Строка «зашло N/M · факт% против модели%»."""
+    fact = won / n * 100.0 if n else 0.0
+    mark = "🟢" if fact >= claim else ("🟡" if fact >= claim - 4 else "🔴")
+    return f"{won}/{n} · {mark} {fact:.0f}% (модель {claim:.0f}%)"
+
+
+def breakdown_text(results: list, epoch: float = 0.0, title: str = "РАЗБОР СТАТИСТИКИ") -> str:
+    """Инструмент разбора: где модель права, где врёт, что кормит канал.
+
+    Считается по построчной истории результатов, поэтому видно не только
+    «зашло / не зашло», но и расхождение с обещанной вероятностью.
+    """
+    rows = [r for r in (results or []) if float(r.get("ts") or 0.0) >= float(epoch or 0.0)]
+    if not rows:
+        return "📊 Закрытых прогнозов пока нет — разбирать нечего."
+    n_all = len(rows)
+    won_all = sum(1 for r in rows if r.get("won"))
+    claim_all = sum(float(r.get("p") or 0.0) for r in rows) / n_all * 100.0
+
+    def agg(key_fn) -> list[tuple[str, int, int, float]]:
+        acc: dict[str, list[float]] = {}
+        for r in rows:
+            k = key_fn(r)
+            if not k:
+                continue
+            a = acc.setdefault(k, [0.0, 0.0, 0.0])
+            a[0] += 1.0
+            a[1] += 1.0 if r.get("won") else 0.0
+            a[2] += float(r.get("p") or 0.0)
+        return [(k, int(v[0]), int(v[1]), v[2] / v[0] * 100.0)
+                for k, v in sorted(acc.items(), key=lambda kv: -kv[1][0])]
+
+    lines = [f"🔍 *{title}*", SEP2,
+             f"🗂 Карточек в разборе: *{n_all}*",
+             f"🎯 Итог: *{won_all}/{n_all}* ({won_all / n_all * 100:.0f}%) против модели {claim_all:.0f}%", ""]
+
+    markets = agg(lambda r: SPORT_MARKET_RU.get(f"{r.get('sport')}:{r.get('market')}",
+                                                f"{r.get('sport')} · {r.get('market')}"))
+    if markets:
+        part = [f"├ {k}: {_share_line(w, m, c)}" for k, m, w, c in markets[:6]]
+        lines += ["🧩 *Рынки (где зарабатываем, где течёт)*"] + part + [""]
+
+    leagues = agg(lambda r: r.get("league") or "")
+    leagues = [x for x in leagues if x[1] >= 10][:6]
+    if leagues:
+        lines += ["🏆 *Лиги*"] + [f"├ {k}: {_share_line(w, m, c)}" for k, m, w, c in leagues] + [""]
+
+    # полосы вероятности: видно, какие входы модель переоценивает
+    bands = (("40-45%", 0.40, 0.45), ("45-50%", 0.45, 0.50), ("50-55%", 0.50, 0.55),
+             ("55-60%", 0.55, 0.60), ("60-65%", 0.60, 0.65), ("65%+", 0.65, 1.01))
+    cal = []
+    for name, lo, hi in bands:
+        sel = [r for r in rows if lo <= float(r.get("p") or 0.0) < hi]
+        if len(sel) < 12:
+            continue
+        claim = sum(float(r.get("p") or 0.0) for r in sel) / len(sel) * 100.0
+        fact = sum(1 for r in sel if r.get("won")) / len(sel) * 100.0
+        delta = fact - claim
+        mark = "🟢" if delta >= -1.5 else ("🟡" if delta >= -5 else "🔴")
+        cal.append(f"├ {name}: заявляли {claim:.0f}% → зашло {fact:.0f}% {mark} ({len(sel)})")
+    if cal:
+        lines += ["🎚 *Калибровка по полосам*"] + cal + [""]
+
+    # оценки карточек: работает ли наш собственный отбор
+    grades = agg(lambda r: r.get("grade") if r.get("grade") in ("A", "B", "C") else "")
+    if grades:
+        label = {"A": "🟢 A · сильная", "B": "🟡 B · рабочая", "C": "🟠 C · наблюдение"}
+        lines += ["🎯 *Оценки карточек*"] + [
+            f"├ {label.get(k, k)}: {_share_line(w, m, c)}" for k, m, w, c in grades] + [""]
+
+    # время: где модель систематически проваливается
+    hours: dict[int, list] = {}
+    for r in rows:
+        hh = datetime.fromtimestamp(float(r.get("ts") or 0.0),
+                                    ZoneInfo(os.environ.get("SUMMARY_TZ", "Europe/Moscow"))).hour
+        hours.setdefault(hh, []).append(r)
+    worst = sorted(((hh, v) for hh, v in hours.items() if len(v) >= 15),
+                   key=lambda kv: sum(1 for r in kv[1] if r.get("won")) / len(kv[1]))[:3]
+    if worst:
+        lines += ["⏰ *Слабые часы (МСК)*"] + [
+            f"├ {hh:02d}:00 — {_share_line(sum(1 for r in v if r.get('won')), len(v), sum(float(r.get('p') or 0) for r in v) / len(v) * 100)}"
+            for hh, v in worst] + [""]
+
+    lines.append("_Разбор по закрытым карточкам. Если кф расчётный (1/вероятность), "
+                 "это проверка модели, а не заработок._")
+    return "\n".join(lines)
+
+
 def summary_text(days: dict, title: str = "ИТОГИ ДНЯ", epoch: float = 0.0,
                  qepoch: float = 0.0, mode: str = "live") -> str:
     """Пост-сводка для канала: цифры за сутки и за всё время.

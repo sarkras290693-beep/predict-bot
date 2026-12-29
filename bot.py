@@ -234,7 +234,11 @@ class BotState:
                                     if float(meta.get("market_price") or 0.0) > 1.0
                                     else ((1.0 / p) if p > 0.02 else 1.0)), 3),
                      "edge": round(float(meta.get("market_edge") or 0.0), 4),
-                     "pre": is_pre, "won": bool(won)})
+                     "pre": is_pre, "won": bool(won),
+                     # ключ карточки и признак реальной цены: без них нельзя
+                     # ни дедуплицировать историю, ни посчитать настоящие деньги
+                     "key": meta.get("card_key"),
+                     "odds_real": bool(float(meta.get("market_price") or 0.0) > 1.0)})
         del rows[:-4000]
         _save_json(config.DATA_DIR / "stats.json", self.stats)
 
@@ -577,8 +581,10 @@ async def _soccer_period_points(app: Application, g: Game, half: int) -> Optiona
 
 
 def _register_card_result(state: BotState, meta: dict, won: bool, total: int,
-                          ts: Optional[float] = None) -> None:
+                          ts: Optional[float] = None, key: str = "") -> None:
     """Записать в статистику основную ставку и каждую линию «лестницы»."""
+    if key:
+        meta = dict(meta, card_key=key)
     state.register_result(meta, won, ts)
     for leg in (meta.get("legs") or []):
         leg_line = float(leg.get("line") or 0)
@@ -714,7 +720,7 @@ async def _settle_by_summary(app: Application, state: "BotState", key: str, card
     short_tail = settler.short_result_line(meta, h, a, won)
     if not await _append_itog(app, card, tail, key, short_tail):
         return False           # попробуем на следующем скане
-    _register_card_result(state, meta, won, h + a, card.get("ts"))
+    _register_card_result(state, meta, won, h + a, card.get("ts"), key)
     state.drop_card(key)
     _note(f"итог по протоколу · {key} · {h}:{a} · "
           f"{'зашло' if won else 'не зашло'}" + (" · прематч" if is_pre else ""))
@@ -750,7 +756,7 @@ async def _settle_soccer_by_summary(app: Application, state: "BotState", key: st
     short_tail = settler.short_result_line(meta, h, a, won)
     if not await _append_itog(app, card, tail, key, short_tail):
         return True          # попробуем в следующий раз
-    _register_card_result(state, meta, won, h + a, card.get("ts"))
+    _register_card_result(state, meta, won, h + a, card.get("ts"), key)
     state.drop_card(key)
     log.info("итог по протоколу: %s — %d:%d", key, h, a)
     return True
@@ -893,7 +899,7 @@ async def _settle_corners(app: Application) -> None:
         short_tail = settler.short_result_line(meta, ch, ca, won)
         if not await _append_itog(app, card, tail, key, short_tail):
             continue
-        _register_card_result(state, meta, won, total, card.get("ts"))
+        _register_card_result(state, meta, won, total, card.get("ts"), key)
         state.drop_card(key)
         log.info("итог угловых: %s — %d:%d", key, ch, ca)
 
@@ -938,7 +944,7 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
             short0 = settler.short_result_line(meta, h0, a0, won0)
             if not await _append_itog(app, card, tail0, key, short0):
                 continue
-            _register_card_result(state, meta, won0, h0 + a0, card.get("ts"))
+            _register_card_result(state, meta, won0, h0 + a0, card.get("ts"), key)
             state.drop_card(key)
             _note(f"итог прематч · {key} · {h0}:{a0} · {'зашло' if won0 else 'не зашло'}")
             log.info("итог прематч: %s — %s (%d:%d)", key, "зашло" if won0 else "не зашло", h0, a0)
@@ -972,7 +978,7 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
         short_tail = settler.short_result_line(meta, h, a, won)
         if not await _append_itog(app, card, tail, key, short_tail):
             continue          # не смогли обновить посты — попробуем на следующем скане
-        _register_card_result(state, meta, won, h + a, card.get("ts"))
+        _register_card_result(state, meta, won, h + a, card.get("ts"), key)
         state.drop_card(key)
         _note(f"итог лайв · {key} · {h}:{a} · {'зашло' if won else 'не зашло'}")
         log.info("итог: %s — %s (%d:%d)", key, "зашло" if won else "не зашло", h, a)
@@ -2313,15 +2319,107 @@ def _reodds(legs: list[dict], stake: int) -> list[dict]:
     return out
 
 
+# Полосы вероятности для честной калибровки. Ошибка модели не «сдвиг в одну
+# сторону», а S-образная: середину (0.40-0.45) она завышает на 5-7 п.п., верх
+# (0.60+) занижает. Одним множителем такое не лечится — в логе видно, как и
+# k=0.83, и k=1.15 отклонялись по Brier. Поэтому правим каждую полосу отдельно.
+_CALIB_BINS = ((0.0, 0.45), (0.45, 0.50), (0.50, 0.55),
+               (0.55, 0.60), (0.60, 0.70), (0.70, 1.01))
+_BAND_PRIOR = 20.0      # сколько «нейтральных» карточек подмешиваем к полосе
+_BAND_CAP = 0.08        # больше 8 п.п. за раз не двигаем — это уже перебор
+
+
+def _band_deltas(rows: list[dict]) -> list[tuple[float, float]]:
+    """Поправки по полосам вероятности: [(центр полосы, дельта)]."""
+    pts: list[tuple[float, float]] = []
+    for lo, hi in _CALIB_BINS:
+        sel = [r for r in rows if lo <= float(r.get("p") or 0.0) < hi]
+        if len(sel) < 15:
+            continue
+        claim = sum(float(r.get("p") or 0.0) for r in sel) / len(sel)
+        fact = sum(1 for r in sel if r.get("won")) / len(sel)
+        delta = len(sel) * (fact - claim) / (len(sel) + _BAND_PRIOR)
+        pts.append((claim, max(-_BAND_CAP, min(_BAND_CAP, delta))))
+    if len(pts) < 2:
+        return []
+    # поправка обязана расти с вероятностью, иначе модель начнёт путать
+    # сильные входы со слабыми (монотонность — главное свойство калибровки)
+    for i in range(1, len(pts)):
+        if pts[i][1] < pts[i - 1][1]:
+            pts[i] = (pts[i][0], pts[i - 1][1])
+    return pts
+
+
+def _apply_bands(p: float, pts: list[tuple[float, float]]) -> float:
+    """Применить поправки полос к вероятности p (линейная интерполяция)."""
+    if not pts or not (0.02 < p < 0.98):
+        return p
+    if p <= pts[0][0]:
+        d = pts[0][1]
+    elif p >= pts[-1][0]:
+        d = pts[-1][1]
+    else:
+        d = pts[-1][1]
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            if x0 <= p <= x1:
+                d = y0 + (y1 - y0) * (p - x0) / max(1e-9, x1 - x0)
+                break
+    return max(0.01, min(0.99, p + d))
+
+
+def _bands_calib(state: "BotState") -> dict[str, list[tuple[float, float]]]:
+    """Поправки полос по видам — с проверкой на отложенных карточках.
+
+    Считаем на первых 70 % карточек вида, проверяем на последних 30 %:
+    применяем, только если Brier на проверке стал лучше.
+    """
+    q = _qepoch(state)
+    rows: dict[str, list[dict]] = {}
+    for r in state.stats.get("results") or []:
+        if float(r.get("ts") or 0.0) < q:
+            continue
+        if not (0.02 < float(r.get("p") or 0.0) < 1.0):
+            continue
+        rows.setdefault(r.get("sport") or "?", []).append(r)
+    out: dict[str, list[tuple[float, float]]] = {}
+    for sport, rs in rows.items():
+        if len(rs) < 60:
+            continue
+        rs = sorted(rs, key=lambda r: float(r.get("ts") or 0.0))
+        cut = max(1, int(len(rs) * 0.7))
+        train, test = rs[:cut], rs[cut:]
+        if len(test) < 20:
+            continue
+        pts = _band_deltas(train)
+        if not pts:
+            continue
+        base = sum((min(0.97, max(0.03, float(r.get("p") or 0.0)))
+                    - (1.0 if r.get("won") else 0.0)) ** 2 for r in test) / len(test)
+        fixed = sum((_apply_bands(float(r.get("p") or 0.0), pts)
+                     - (1.0 if r.get("won") else 0.0)) ** 2 for r in test) / len(test)
+        if fixed >= base - 1e-5:
+            _note(f"калибровка полос {sport}: не улучшила Brier "
+                  f"({base:.4f} → {fixed:.4f}) — не применяем")
+            continue
+        out[sport] = pts
+        moves = ", ".join(f"{c * 100:.0f}%→{(c + d) * 100:.0f}%" for c, d in pts)
+        _note(f"калибровка полос {sport}: применена, Brier {base:.4f} → {fixed:.4f} ({moves})")
+    return out
+
+
 def _shrink(p: float, sport: str) -> float:
     """Сжимаем уверенность модели по фактической калибровке вида спорта."""
     k = float(config.SPORT_SHRINK.get(sport, 1.0)) * float(_AUTO_K.get(sport, 1.0))
-    if k >= 0.999:
-        return p
-    return max(0.0, min(1.0, 0.5 + (p - 0.5) * k))
+    if k < 0.999:
+        p = 0.5 + (p - 0.5) * k
+    bands = _AUTO_BANDS.get(sport)
+    if bands:
+        p = _apply_bands(p, bands)
+    return max(0.0, min(1.0, p))
 
 
 _AUTO_K: dict[str, float] = {}       # поправка уверенности по видам (обновляется в _bans)
+_AUTO_BANDS: dict[str, list[tuple[float, float]]] = {}   # поправки полос по видам
 _SPORT_WEAK: set[str] = set()        # виды с доказанно минусовым ROI — выше B не поднимаем
 
 
@@ -2493,6 +2591,8 @@ def _bans(state: BotState) -> set:
     state.bans_ts = now
     _AUTO_K.clear()
     _AUTO_K.update(_auto_calib(state))
+    _AUTO_BANDS.clear()
+    _AUTO_BANDS.update(_bands_calib(state))
     _SPORT_WEAK.clear()
     for sp, (n, r) in _sport_quality(state).items():
         if n >= config.WEAK_SPORT_MIN and r < config.WEAK_SPORT_ROI:
@@ -2945,7 +3045,7 @@ async def settle_tennis_cards(app: Application, matches: list) -> None:
         short_tail = settler.short_result_line(meta, p1_total, p2_total, won)
         if not await _append_itog(app, card, tail, key, short_tail):
             continue
-        _register_card_result(state, meta, won, total, card.get("ts"))
+        _register_card_result(state, meta, won, total, card.get("ts"), key)
         state.drop_card(key)
         log.info("итог теннис: %s — %s (%d геймов)", key, "зашло" if won else "не зашло", total)
 
@@ -3818,6 +3918,13 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         parse_mode="Markdown")
 
 
+async def cmd_rez(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Разбор статистики: рынки, лиги, полосы вероятности, слабые часы."""
+    state: BotState = context.application.bot_data["state"]
+    text = settler.breakdown_text(state.stats.get("results") or [], epoch=_epoch(state))
+    await update.message.reply_text(_cut(text), parse_mode="Markdown")
+
+
 async def cmd_cards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Сколько карточек ждут своего итога."""
     state: BotState = context.application.bot_data["state"]
@@ -3953,6 +4060,7 @@ def main() -> None:
     app.add_handler(CommandHandler("channel", cmd_channel))
     app.add_handler(CommandHandler("max", cmd_max))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("rez", cmd_rez))
     app.add_handler(CommandHandler("cards", cmd_cards))
     log.info("polling…")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
