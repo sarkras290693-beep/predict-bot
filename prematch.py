@@ -20,6 +20,10 @@ import config
 import sources_odds
 
 HOCKEY_TOTAL = {"КХЛ": 5.35, "NHL": 6.15}
+
+# поправка уверенности по видам спорта — её выставляет бот по фактическим
+# результатам прематч-карточек (см. bot._pre_calib)
+CALIB: dict[str, float] = {}
 DEFAULT_TOTAL = {"soccer": 2.7, "hockey": 5.6, "basketball": 220.0}
 
 
@@ -263,9 +267,13 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
                 t = ph + pa
                 ph, pa, pd = ph / t, pa / t, 0.0
 
+    k_cal = float(CALIB.get(sport, 1.0) or 1.0)
+
     def _add(kind: str, line: Optional[float], price: float,
              p_model: float, p_market: float) -> None:
         p_use = blend * p_model + (1.0 - blend) * p_market
+        if k_cal < 0.999:            # модель переоценивает себя — подтягиваем к 50/50
+            p_use = 0.5 + (p_use - 0.5) * k_cal
         if p_use - p_market < min_gap:
             return
         edge = p_use * price - 1.0

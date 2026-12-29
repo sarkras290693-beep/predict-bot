@@ -216,7 +216,8 @@ class BotState:
         epoch = float(self.stats.get("epoch") or 0.0)
         if epoch and ts and float(ts) < epoch:
             return          # карточка открыта до отсечки — в новую статистику не идёт
-        days = self.stats.setdefault("days", {})
+        is_pre = bool(meta.get("prematch") or meta.get("pre"))
+        days = self.stats.setdefault("pre_days" if is_pre else "days", {})
         day_key = settler.day_key()
         day = days.get(day_key) or settler.empty_day()
         days[day_key] = settler.add_result(day, meta, won)
@@ -228,8 +229,11 @@ class BotState:
                      "league": meta.get("league") or meta.get("league_ru"),
                      "grade": meta.get("grade") or "—",
                      "p": round(p, 4),
-                     "odds": round((1.0 / p) if p > 0.02 else 1.0, 3),
-                     "won": bool(won)})
+                     "odds": round((float(meta.get("market_price") or 0.0)
+                                    if float(meta.get("market_price") or 0.0) > 1.0
+                                    else ((1.0 / p) if p > 0.02 else 1.0)), 3),
+                     "edge": round(float(meta.get("market_edge") or 0.0), 4),
+                     "pre": is_pre, "won": bool(won)})
         del rows[:-4000]
         _save_json(config.DATA_DIR / "stats.json", self.stats)
 
@@ -2256,6 +2260,49 @@ def _brier(rows: list[dict], k: float = 1.0) -> float:
     return s / len(rows)
 
 
+def _pre_calib(state: BotState) -> dict[str, float]:
+    """Поправка уверенности для прематча — только по прематч-карточкам.
+
+    Логика та же, что у лайва: подгоняем множитель на первых 70% карточек вида
+    и проверяем на последних 30%. Не улучшил Brier — не применяем. Смешивать
+    прематч с лайвом в одну поправку нельзя: механика разная.
+    """
+    q = _qepoch(state)
+    rows: dict[str, list[dict]] = {}
+    for r in state.stats.get("results") or []:
+        if not r.get("pre"):
+            continue
+        if float(r.get("ts") or 0.0) < q:
+            continue
+        if not (0.02 < float(r.get("p") or 0.0) < 1.0):
+            continue
+        rows.setdefault(r.get("sport") or "?", []).append(r)
+    lo, hi = config.AUTO_CALIB_CLIP
+    prior = float(config.AUTO_CALIB_PRIOR)
+    out: dict[str, float] = {}
+    for sport, rs in rows.items():
+        n = len(rs)
+        if n < config.AUTO_CALIB_MIN:
+            continue
+        rs = sorted(rs, key=lambda r: float(r.get("ts") or 0.0))
+        cut = max(1, int(n * 0.7))
+        train, test = rs[:cut], rs[cut:]
+        claim = sum(float(r.get("p") or 0.0) for r in train) / len(train)
+        fact = sum(1 for r in train if r.get("won")) / len(train)
+        if claim <= 0.5:
+            continue
+        k_raw = (fact - 0.5) / (claim - 0.5)
+        k = (len(train) * k_raw + prior * 1.0) / (len(train) + prior)
+        k = max(lo, min(hi, k))
+        if abs(k - 1.0) < 0.03 or len(test) < 25:
+            continue
+        if _brier(test, k) >= _brier(test, 1.0) - 1e-5:
+            continue
+        out[sport] = round(k, 3)
+        _note(f"калибровка прематча {sport}: k={k:.2f} применена")
+    return out
+
+
 def _auto_calib(state: BotState) -> dict[str, float]:
     """Поправка уверенности по видам — с проверкой, что она работает.
 
@@ -3257,8 +3304,36 @@ async def post_summary(app: Application, manual: bool = False) -> None:
         except TelegramError as e:
             log.warning("сводка в канал: %s", e)
             _note(f"сводка: ОШИБКА {e}")
+    # прематч — отдельным постом в свой канал: у него своя статистика
+    pre_text = _prematch_summary(state)
+    pre_chat = _prematch_chat()
+    if pre_text and pre_chat:
+        try:
+            await app.bot.send_message(pre_chat, pre_text, parse_mode="Markdown")
+            log.info("сводка прематча отправлена в канал %s", pre_chat)
+            _note("сводка прематча: отправлена в канал")
+        except TelegramError as e:
+            log.warning("сводка прематча: %s", e)
+            _note(f"сводка прематча: ОШИБКА {e}")
     if manual:
         return
+
+
+def _prematch_summary(state: BotState) -> str:
+    """Текст итогов прематча: своя статистика, отдельно от лайва."""
+    pre_days = state.stats.get("pre_days") or {}
+    if not pre_days:
+        return ""
+    rows = [r for r in (state.stats.get("results") or []) if r.get("pre")]
+    text = settler.summary_text({"days": pre_days, "results": rows},
+                                title="ИТОГИ ПРЕМАТЧА", epoch=_epoch(state),
+                                qepoch=_qepoch(state), mode="pre")
+    # средний запас — то, чем прематч отличается от лайва
+    edges = [float(r.get("edge") or 0.0) for r in rows if r.get("edge")]
+    if edges:
+        avg = sum(edges) / len(edges) * 100.0
+        text += f"\n📉 Средний запас к рынку: *{avg:+.1f}%* (ставок: {len(edges)})"
+    return text
 
 
 async def post_fixtures(app: Application) -> None:
@@ -3478,6 +3553,10 @@ async def prematch_scan(app: Application) -> None:
     if int(state.sent.get(today_key) or 0) >= int(config.PREMARKET_MAX_PER_DAY):
         return
     now = time.time()
+    try:
+        prematch.CALIB = _pre_calib(state)
+    except Exception as e:
+        log.warning("калибровка прематча: %s", e)
     horizon = float(config.PREMARKET_LOOKAHEAD_H) * 3600
     sports = tuple(getattr(config, "PREMARKET_SPORTS", ()))
     found: list["prematch.Pick"] = []
@@ -3611,8 +3690,13 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Показать статистику по закрытым прогнозам прямо в чате."""
     state: BotState = context.application.bot_data["state"]
     await update.message.reply_text(
-        settler.summary_text(state.stats, title="СТАТИСТИКА", epoch=_epoch(state),
+        settler.summary_text(state.stats, title="ЛАЙВ · статистика", epoch=_epoch(state),
                              qepoch=_qepoch(state)),
+        parse_mode="Markdown")
+    pre = _prematch_summary(state)
+    await update.message.reply_text(
+        pre or "🎯 *ПРЕМАТЧ*\nЗакрытых предматчевых прогнозов пока нет — "
+               "первая статистика появится после первых матчей.",
         parse_mode="Markdown")
 
 

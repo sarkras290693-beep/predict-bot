@@ -158,7 +158,8 @@ def result_line(meta: dict, h: int, a: int, won: bool) -> str:
         detail = f"{h}:{a} = {total} {unit_word(sport, total)}"
 
     p = float(meta.get("p") or 0)
-    odds = (1.0 / p) if p > 0.02 else 0.0
+    price = float(meta.get("market_price") or 0)
+    odds = price if price > 1.0 else ((1.0 / p) if p > 0.02 else 0.0)
     mark = f"✅ *ЗАШЛО* — {bet}" if won else f"❌ *НЕ ЗАШЛО* — {bet}"
 
     legs = meta.get("legs") or []
@@ -217,7 +218,10 @@ def empty_day() -> dict:
 def add_result(day: dict, meta: dict, won: bool) -> dict:
     """Добавить результат в дневную статистику (флэт: 1 единица на ставку)."""
     p = float(meta.get("p") or 0.0)
-    odds = (1.0 / p) if p > 0 else 1.0
+    # считаем по реальной цене, если она известна: ROI должен быть про то,
+    # что реально платят, а не про расчётную цифру модели
+    price = float(meta.get("market_price") or 0.0)
+    odds = price if price > 1.0 else ((1.0 / p) if p > 0 else 1.0)
     sport = meta.get("sport", "other")
     d = day if isinstance(day, dict) and "cards" in day else empty_day()
     d["cards"] += 1
@@ -295,7 +299,7 @@ SPORT_RU = {"basketball": "🏀 баскетбол", "hockey": "🏒 хокке�
 
 
 def summary_text(days: dict, title: str = "ИТОГИ ДНЯ", epoch: float = 0.0,
-                 qepoch: float = 0.0) -> str:
+                 qepoch: float = 0.0, mode: str = "live") -> str:
     """Пост-сводка для канала: цифры за сутки и за всё время.
 
     epoch — момент пост-отсечки: всё, что закрыто раньше, в отчёт не попадает,
@@ -438,10 +442,18 @@ def summary_text(days: dict, title: str = "ИТОГИ ДНЯ", epoch: float = 0.
     if total["cards"] > day["cards"]:
         lines += ["", "📚 *За всё время*"] + block(total)
 
-    lines += ["", "_Считаем по закрытым прогнозам: 1 единица на ставку, "
-                  "кф = 1/вероятность модели. ROI — прибыль на оборот, не гарантия._",
-              "",
-              "Завтра снова лайв: хоккей — по периодам, баскетбол — по четвертям, "
-              "футбол — по таймам. Разбор карточки — в закреплённом посте. "
-              "18+ Играй ответственно."]
+    if mode == "pre":
+        tail = ("Завтра снова прематч: футбол, хоккей, баскетбол — за несколько часов "
+                "до матча, с проверкой цены по рынку. 18+ Играй ответственно.")
+        price_note = ("кф — реальная цена рынка, если она есть, иначе расчётная "
+                      "1/вероятность модели")
+    else:
+        tail = ("Завтра снова лайв: хоккей — по периодам, баскетбол — по четвертям, "
+                "футбол — по таймам. Разбор карточки — в закреплённом посте. "
+                "18+ Играй ответственно.")
+        price_note = ("кф — реальная цена рынка, если она есть, иначе расчётная "
+                      "1/вероятность модели")
+    lines += ["", f"_Считаем по закрытым прогнозам: 1 единица на ставку, {price_note}. "
+                   "ROI — прибыль на оборот, не гарантия._",
+              "", tail]
     return "\n".join(lines)
