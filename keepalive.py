@@ -82,12 +82,23 @@ def save() -> bool:
 
     br = branch()
     print(f"[state] ветка: {br}", flush=True)
-    for attempt in range(1, 4):
-        run("fetch", "-q", "origin", br, label=f"git fetch (попытка {attempt})")
-        run("rebase", "-q", f"origin/{br}", label=f"git rebase (попытка {attempt})")
+    for attempt in range(1, 5):
+        # 1) обычный путь: ветка не двигалась — просто пушим
         if run("push", "-q", "origin", f"HEAD:{br}", label=f"git push (попытка {attempt})"):
             print(f"[state] сохранено, попытка {attempt}", flush=True)
             return True
+        # 2) ветку увели (например, туда пушил человек) — подтягиваем и переигрываем
+        run("rebase", "--abort", label="git rebase --abort")
+        run("fetch", "-q", "origin", br, label=f"git fetch (попытка {attempt})")
+        r = git("rebase", "-q", f"origin/{br}")
+        if r.returncode != 0:
+            # переиграть не удалось: остаёмся на своей ветке и СЛИВАЕМ удалённую,
+            # оставляя наше состояние (data/) главным. Так публикации не теряются.
+            run("rebase", "--abort", label="git rebase --abort (2)")
+            run("reset", "-q", "--hard", "ORIG_HEAD", label="git reset к своему коммиту")
+            run("fetch", "-q", "origin", br, label="git fetch (после отката)")
+            run("merge", "-q", "--no-edit", "-X", "ours", f"origin/{br}",
+                label="git merge (наше data главнее)")
         time.sleep(3)
     print("[state] НЕ УДАЛОСЬ сохранить состояние", flush=True)
     return False
