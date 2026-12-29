@@ -3414,13 +3414,65 @@ async def _publish_prematch(app: Application, text: str) -> list[tuple[int, int,
     return entries
 
 
+async def _prematch_on_start(app: Application) -> None:
+    """После старта: досылаем прематч в канал, если он уже привязан."""
+    await asyncio.sleep(20)
+    try:
+        await prematch_catchup(app)
+    except Exception as e:
+        log.warning("прематч досыл на старте: %s", e)
+
+
+async def prematch_catchup(app: Application) -> None:
+    """Дослать в канал прематч-карточки, которые успели выйти только в личку.
+
+    Канал мог быть не привязан в момент публикации (как было 29.12): карточки
+    ушли владельцу, а в канал нет. Как только канал известен — доcылаем, но
+    только по матчам, которые ещё не начались.
+    """
+    state: BotState = app.bot_data["state"]
+    channel = _prematch_chat().strip()
+    if not channel or not state.cards:
+        return
+    now = time.time()
+    for key in list(state.cards):
+        card = state.cards.get(key) or {}
+        meta = card.get("meta") or {}
+        if not meta.get("prematch"):
+            continue
+        start = float(meta.get("start_ts") or 0.0)
+        if start and start < now:
+            continue                    # матч уже идёт — досылать поздно
+        refs = card.get("refs") or []
+        if any(str(r[0]).strip() == channel for r in refs):
+            continue                    # в канале уже есть
+        text = card.get("text") or ""
+        if not text:
+            continue
+        try:
+            msg = await app.bot.send_message(channel, _cut(text), parse_mode="Markdown")
+        except TelegramError as e:
+            _note(f"прематч, досыл в канал: ОШИБКА {e}")
+            continue
+        state.add_card(key, meta, [(int(msg.chat_id), int(msg.message_id), _cut(text), False)])
+        _need_sync()
+        _note(f"прематч · досыл в канал · {meta.get('home')} — {meta.get('away')} · "
+              f"{meta.get('bet_text')}")
+
+
 async def prematch_scan(app: Application) -> None:
     """Раз в ~20 минут: смотрим предстоящие матчи и ищем запас против рынка."""
     if not getattr(config, "PREMARKET_ENABLED", False):
         return
     state: BotState = app.bot_data["state"]
     session: Optional[aiohttp.ClientSession] = app.bot_data.get("http")
-    if session is None or not state.last_games:
+    if session is None:
+        return
+    try:
+        await prematch_catchup(app)      # вдруг канал привязали позже публикации
+    except Exception as e:
+        log.warning("прематч досыл: %s", e)
+    if not state.last_games:
         return
     today_key = f"pm:{settler.day_key()}"
     if int(state.sent.get(today_key) or 0) >= int(config.PREMARKET_MAX_PER_DAY):
@@ -3483,7 +3535,7 @@ async def prematch_scan(app: Application) -> None:
             continue
         market_map = {"total_over": "total_over", "total_under": "total_under",
                       "win_home": "home_more", "win_away": "away_more"}
-        meta = {"sport": pk.sport, "game_id": pk.game_id, "period": 0,
+        meta = {"sport": pk.sport, "game_id": pk.game_id, "period": 0, "start_ts": pk.start_ts,
                 "period_label": "матча", "market": market_map.get(pk.market, pk.market),
                 "line": pk.line, "bet_text": pk.bet_text, "p": pk.p,
                 "stake": float(config.STAKE_RUB), "home": pk.home, "away": pk.away,
@@ -3631,6 +3683,7 @@ async def _post_init(app: Application) -> None:
             log.info("прематч: каждые %s с, канал %s", config.PREMARKET_INTERVAL,
                      _prematch_chat() or "не задан (только личка)")
             _note(f"прематч: включён, канал {_prematch_chat() or 'не задан'}")
+        app.create_task(_prematch_on_start(app))
         app.create_task(_catchup_daily(app))
     except Exception as e:
         log.warning("не удалось поставить сводку дня: %s", e)
