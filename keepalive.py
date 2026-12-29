@@ -27,9 +27,26 @@ MAX_RUNTIME = int(os.environ.get("MAX_RUNTIME_SECONDS", str(5 * 3600 + 45 * 60))
 LOCAL_ONLY = os.environ.get("STATE_LOCAL_ONLY") == "1"
 
 
+GIT_TIMEOUT = int(os.environ.get("GIT_TIMEOUT", "90"))
+
+
 def git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(ROOT), *args],
-                          capture_output=True, text=True)
+    """Запустить git, но никогда не висеть на нём бесконечно.
+
+    ровно из-за этого бот уже дважды «замирал»: git push/fetch уходил в сеть и
+    не возвращался, супервизор навсегда застревал в цикле сохранения, состояние
+    переставало уезжать в репозиторий. Теперь у каждой команды таймаут, а
+    запрос пароля отключён (GIT_TERMINAL_PROMPT=0), чтобы git не ждал ввода.
+    """
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    try:
+        return subprocess.run(["git", "-C", str(ROOT), *args],
+                              capture_output=True, text=True,
+                              timeout=GIT_TIMEOUT, env=env)
+    except subprocess.TimeoutExpired:
+        print(f"[state] git {' '.join(args)} не ответил за {GIT_TIMEOUT} с", flush=True)
+        return subprocess.CompletedProcess(
+            ["git", *args], 124, "", f"timeout {GIT_TIMEOUT}s")
 
 
 def branch() -> str:
@@ -104,10 +121,14 @@ def save() -> bool:
     return False
 
 
+MAX_SAVE_STALL = int(os.environ.get("MAX_SAVE_STALL", "1500"))   # 25 минут
+
+
 def main() -> None:
     restore()
     deadline = time.time() + MAX_RUNTIME
     last_save = time.time()
+    last_ok = time.time()          # когда состояние последний раз реально уехало
 
     while time.time() < deadline:
         # «пульс» — по нему видно в репозитории, что бот жив (коммитится вместе с data/)
@@ -129,11 +150,26 @@ def main() -> None:
                     mark.unlink()
                 except OSError:
                     pass
-                save()
                 last_save = time.time()
+                if save():
+                    last_ok = time.time()
             if time.time() - last_save > PUSH_EVERY:
-                save()
                 last_save = time.time()
+                if save():
+                    last_ok = time.time()
+            # сохранение не идёт слишком долго (сеть, блокировка ветки) —
+            # выходим мягко: следующий запуск Actions подхватит состояние с диска
+            if time.time() - last_ok > MAX_SAVE_STALL:
+                print(f"[supervisor] состояние не сохраняется "
+                      f"{int(time.time() - last_ok)} с — мягкая остановка, "
+                      f"чтобы запустился следующий прогон", flush=True)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=25)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                save()
+                return
             if time.time() >= deadline:
                 print("[supervisor] подходит к лимиту времени — мягкая остановка", flush=True)
                 proc.terminate()
