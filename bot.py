@@ -2788,6 +2788,13 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
     if not meta.get("p") or float(meta.get("p") or 0.0) <= 0.02:
         _log_skip(key, f"нечего ставить (нет рынка в диапазоне): пропуск {what} · {key}")
         return False
+    # В канал и в личку идёт только «зелёное» и «жёлтое» — A и B.
+    # Оценка C («наблюдение») не публикуется вовсе: 29.12 такие карточки
+    # составляли больше половины потока и выглядели как шлак.
+    if getattr(config, "SKIP_GRADE_C", False) and grade == "C":
+        _log_skip(key, f"оценка C · наблюдение — не публикуем: {what} · {key} · "
+                       f"{meta.get('signals') or 'нет данных'} · перевес {meta.get('edge')}")
+        return False
     if not config.COVER_ALL and grade == "C":
         _log_skip(key, f"отбор C: пропуск {what} · {key} · "
                        f"{meta.get('signals') or 'нет данных'} · перевес {meta.get('edge')}")
@@ -3932,6 +3939,9 @@ async def prematch_scan(app: Application) -> None:
         refs_by_game[str(g.id)] = dict(g.ref or {})
         for pk in picks:
             if pk.key in state.sent:
+                continue
+            # оценка C в прематче — это запас меньше 6%: не публикуем
+            if getattr(config, "SKIP_GRADE_C", False) and pk.edge < 0.06:
                 continue
             found.append(pk)
     found.sort(key=lambda x: -x.edge)
