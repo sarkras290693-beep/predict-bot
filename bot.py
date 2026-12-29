@@ -3372,7 +3372,12 @@ async def prematch_scan(app: Application) -> None:
             found.append(pk)
     found.sort(key=lambda x: -x.edge)
     sent_now = 0
-    seen_games: set[str] = set()
+    # один матч — одна предматчевая карточка в сутки: линия успевает съехать,
+    # и без этого по одному матчу выходило по две ставки подряд
+    seen_games: set[str] = {
+        str((c.get("meta") or {}).get("game_id"))
+        for c in state.cards.values() if (c.get("meta") or {}).get("prematch")
+    }
     for pk in found:
         if int(state.sent.get(today_key) or 0) + sent_now >= int(config.PREMARKET_MAX_PER_DAY):
             break
