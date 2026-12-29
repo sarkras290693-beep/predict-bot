@@ -34,6 +34,7 @@ import fixtures
 import settler
 import sources_tennis
 import sources_euroleague
+import sources_odds
 import signals
 from predictor import (
     QuarterForecast,
@@ -328,6 +329,8 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
                 return [list(r) for r in existing["refs"]]
 
     to_channel = _channel_allowed(state, meta)
+    if (meta or {}).get("no_channel"):
+        to_channel = False            # рынок платит меньше расчётного — в канал не идём
     if meta is not None:
         meta["channel"] = to_channel
 
@@ -1363,7 +1366,7 @@ def _short_text(meta: dict) -> str:
         lines.append(when)
     lines.append(f"🎯 БЕРЁМ: {_short_bet(meta)}")
     if odds:
-        lines.append(f"💰 кф ~{odds:.2f} · {p * 100:.0f}% · "
+        lines.append(f"💰 минимум {odds:.2f} · {p * 100:.0f}% · "
                      f"{stake:,.0f} ₽ → {payout:,.0f} ₽".replace(",", " "))
     if gmark:
         lines.append(gmark)
@@ -1635,7 +1638,7 @@ def _pick_block(pick: str, p: float, short: str,
     note = _count_note(pick)
     if note:
         lines.append(f"📌 Считаем: {note}")
-    lines.append(f"💰 кф ~{_odds(p)} ┃ 🎲 {pct(p)} ┃ {mark} {_confidence_word(p)}")
+    lines.append(f"💰 минимум {_odds(p)} ┃ 🎲 {pct(p)} ┃ {mark} {_confidence_word(p)}")
     alt_txt = [f"{l} — {pct(pp)}" for l, pp, *_ in alts if pp >= 0.35][:2]
     if alt_txt:
         lines.append("🧩 Ещё на столе: " + " ▫️ ".join(alt_txt))
@@ -2451,6 +2454,79 @@ def _log_skip(key: str, msg: str) -> None:
     _note(msg)
 
 
+_PERIOD_MARKET = {"goal_in_period": ("total", 0.5, "over")}
+
+
+async def _apply_market(app: Application, meta: dict) -> Optional[float]:
+    """Достаём реальный кф с рынка и запас по нему. None — рынок не нашли."""
+    if not getattr(config, "MARKET_ODDS_ENABLED", False) or not meta:
+        return None
+    session: Optional[aiohttp.ClientSession] = app.bot_data.get("http")
+    if session is None:
+        return None
+    sport = meta.get("sport") or ""
+    market = meta.get("market") or ""
+    period = meta.get("period")
+    line = meta.get("line")
+    if market in _PERIOD_MARKET:
+        kind, line, side = _PERIOD_MARKET[market]
+    elif market in ("total_over", "total_under"):
+        kind, side = "total", ("over" if market == "total_over" else "under")
+    else:
+        return None
+    try:
+        line = float(line) if line is not None else None
+    except (TypeError, ValueError):
+        line = None
+    if kind == "total" and line is None:
+        return None
+    try:
+        found = await sources_odds.find_price(
+            session, sport, meta.get("league_ru") or "", meta.get("home") or "",
+            meta.get("away") or "", period, kind, line, side)
+    except Exception as e:
+        log.warning("рынок: %s", e)
+        return None
+    if not found:
+        return None
+    price = float(found["price"])
+    meta["market_price"] = price
+    try:
+        p = float(meta.get("p") or 0.0)
+    except (TypeError, ValueError):
+        p = 0.0
+    if p > 0:
+        meta["market_edge"] = round(p * price - 1.0, 4)
+    return price
+
+
+def _odds_market_line(meta: dict) -> str:
+    """Строка «рынок: кф X · запас Y%» — если цена рынка известна."""
+    price = (meta or {}).get("market_price")
+    if not price:
+        return ""
+    edge = (meta or {}).get("market_edge")
+    tail = ""
+    if edge is not None:
+        tail = f" · запас {float(edge) * 100:+.0f}%".replace("-", "−")
+    if (meta or {}).get("no_channel"):
+        tail += " · в канал не даём"
+    return f"📉 рынок: кф {float(price):.2f}{tail}"
+
+
+def _inject_market(text: str, meta: dict) -> str:
+    """Вставляем строку рынка сразу после строки с деньгами."""
+    extra = _odds_market_line(meta)
+    if not extra or "📉 рынок:" in text:
+        return text
+    lines = text.split("\n")
+    for i, ln in enumerate(lines):
+        if ln.startswith("💰"):
+            lines.insert(i + 1, extra)
+            return "\n".join(lines)
+    return text
+
+
 async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
                         what: str) -> bool:
     """Публикуем карточку и помечаем отрезок — или пропускаем и НЕ помечаем.
@@ -2459,6 +2535,16 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
     появляются данные (удары, броски, перевес), карточка выйдет на следующем скане.
     """
     state: BotState = app.bot_data["state"]
+    price = await _apply_market(app, meta)
+    edge = (meta or {}).get("market_edge")
+    if price and edge is not None and float(edge) < float(config.MARKET_MIN_EDGE):
+        bad = f"рынок даёт кф {price:.2f}: запас {float(edge) * 100:+.0f}%"
+        if float(edge) < float(getattr(config, "MARKET_SKIP_EDGE", -0.12)):
+            _log_skip(key, f"{bad} — пропуск {what} · {key}")
+            return False
+        meta["no_channel"] = True     # подписчикам не даём, владельцу в личку — да
+        _log_skip(key, f"{bad} — только в личку {what} · {key}")
+    text = _inject_market(text, meta or {})
     if MIN_GRADE in ("A", "B") and not _gate(app, key, meta, what):
         return False
     state.mark(key)
