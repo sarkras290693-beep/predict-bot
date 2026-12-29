@@ -73,45 +73,53 @@ DISCLAIMER = "_Модель: силы команд из таблиц + темп 
 
 PIN_TEXT = """📌 *КАК ЧИТАТЬ ПРОГНОЗЫ «СПОРТИВНЫЙ ИНСАЙД»*
 
-Мы даём живые прогнозы *по отрезкам*: хоккей — каждый период, баскетбол — каждая четверть, футбол — каждый тайм. Ставка всегда на конкретный отрезок, а не на исход матча.
+Мы даём живые прогнозы *по отрезкам*: хоккей — период, баскетбол — четверть, футбол — тайм. Ставка всегда на конкретный отрезок, а не на исход матча.
 
 *Разбираем карточку*
 🏒 *Локомотив 1:0 Лада*
 КХЛ · 2-й период
-🎯 БЕРЁМ: ТБ 1.5 шайб
-💰 кф ~1.85 · 54% · 1 500 ₽ → 2 775 ₽
+🎯 БЕРЁМ: гол в периоде
+💰 кф 1.30 · 64% · 1 500 ₽ → 1 950 ₽
+📉 по модели выгодно от 1.56 — сейчас ниже
 🟡 B · рабочая
 Почему: броски 18:14 · темп высокий, по модели ждём 1.9 шайбы
 
 • Первая строка — счёт прямо сейчас
 • Вторая — лига и отрезок (период / четверть / тайм)
-• 🎯 *БЕРЁМ* — сама ставка: ТБ — тотал больше, ТМ — тотал меньше, «гол в периоде» — хотя бы одна шайба до конца периода
-• 💰 кф — *реальный* коэффициент Pinnacle на этот рынок, не выдумка модели. Выплата считается по нему. Если Pinnacle цену не даёт — пишем «по модели от X» и это расчётная цифра
-• 📉 «по модели выгодно от X» — граница: брать есть смысл только если в вашей конторе кф не ниже этого, иначе перевеса уже нет
-• 🟢 A · сильная / 🟡 B · рабочая / 🟠 C · наблюдение — качество сигнала. A — статистически сильные, C — под наблюдением, такую можно спокойно пропустить
-• *Почему* — на чём основан прогноз: броски, удары, темп и ожидание модели на отрезок
+• 🎯 *БЕРЁМ* — сама ставка: ТБ — тотал больше, ТМ — тотал меньше, «гол в периоде» — хотя бы одна шайба до конца отрезка
+• 🎲 64% — вероятность события по модели
+• 💰 кф — *реальная цена Pinnacle* на этот рынок прямо сейчас. Выплата в карточке считается именно по ней
+• 📉 *по модели выгодно от 1.56* — цена, начиная с которой ставка имеет смысл
+• 🟢 A · сильная / 🟡 B · рабочая / 🟠 C · наблюдение — качество сигнала. C можно спокойно пропустить
+• *Почему* — на чём основан прогноз: броски, удары, темп, ожидание модели на отрезок
+
+*Главное: как считается коэффициент*
+Модель считает вероятность события. Честный коэффициент — это 1 ÷ вероятность. Например, вероятность 64% → 1 ÷ 0.64 = 1.56. Это цена, при которой ставка отбивает риск.
+
+Дальше правило одной строкой:
+✅ В твоей конторе кф *1.56 или выше* — берём, перевес на нашей стороне
+❌ В конторе кф *ниже 1.56* (1.30, 1.40, 1.50) — не берём: в этой цене перевеса уже нет
+
+Поэтому в карточке две цифры: сколько платят сейчас (Pinnacle) и от какой цены ставка вообще имеет смысл. Если у твоего букмекера кф ниже второй цифры — прогноз пропускаем, даже когда он верный.
+
+Простая проверка: событие 64%, кф 1.30 → 0.64 × 1.30 = 0.83. То есть на дистанции ты теряешь, хотя угадываешь чаще половины. Угадать исход и заработать — разные вещи.
+
+Если Pinnacle цену не даёт, вместо 💰 пишем «по модели от X» — это честно помечено как расчёт, а не как реальная цена.
 
 *Как мы работаем*
-• Только лайв и только отрезки — никаких «до матча»
-• Проигрыш не догоняем, сумму не удваиваем
+• Только лайв и только отрезки
 • Итог приходит правкой того же поста: ✅ ЗАШЛО или ❌ МИМО
 • Каждый день в *10:00 МСК* — итоги: сколько зашло, проходимость, ROI
+• Никаких обещаний по проходимости и «прогрузов»: цифры по факту, включая минусовые дни
 
 *Пять правил, которые экономят деньги*
 1️⃣ Одна и та же сумма на каждый прогноз (в расчёте — 1 500 ₽)
-2️⃣ Кэф ниже 1.50 не берём: риск не отбивается
+2️⃣ Кф ниже 1.50 не берём: риск не отбивается. Порог считаем по реальной цене, не по расчётной
 3️⃣ Метку C можно пропускать — это наблюдение, а не рекомендация
-4️⃣ Не ставить на всё подряд: 1–3 ставки в день — норма
-5️⃣ Если у букмекера кэф ниже нашего — ставка уже невыгодна, пропустите
+4️⃣ 1–3 ставки в день — норма, гнать объём не надо
+5️⃣ Проигрыш не догоняем, сумму не удваиваем
 
-*Команды в личке бота*
-/today — расписание матчей на сегодня (время МСК)
-/games — что идёт прямо сейчас
-/predict — прогнозы по живым матчам
-/stats — статистика и ROI
-/help — эта памятка
-
-18+ Играй ответственно. Прогноз — это оценка вероятности, а не гарантия."""
+18+ Ставки — это риск. Играй ответственно. Связь — @AlexBoldrev"""
 
 
 # ---------------------------------------------------------------------------
@@ -2999,6 +3007,22 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     chat = msg.chat
     _note(f"пост в канале {chat.id} «{getattr(chat, 'title', '') or chat.type}»")
     log.info("пост в канале %s (%s)", chat.id, chat.title)
+    live = str(getattr(config, "CHANNEL", "") or "")
+    if str(chat.id) == live or (getattr(chat, "username", "") and live.endswith(chat.username or "")):
+        return                       # это основной канал, прематч сюда не привязываем
+    if _prematch_chat():
+        return                       # канал прематча уже выбран
+    _bind_prematch_chat(int(chat.id))
+    _note(f"прематч: канал привязан — {chat.id} «{getattr(chat, 'title', '') or ''}»")
+    owner = config.OWNER_CHAT_ID
+    if owner:
+        try:
+            await context.bot.send_message(
+                owner, f"✅ Прематч-канал привязан: {getattr(chat, 'title', '') or chat.id}\n"
+                       f"id `{chat.id}` — карточки прематча теперь идут сюда и тебе в личку.",
+                parse_mode="Markdown")
+        except TelegramError:
+            pass
 
 
 async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3156,6 +3180,28 @@ async def cmd_max(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def cmd_prematch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Показать или задать канал для предматчевых прогнозов."""
+    owner = int(getattr(config, "OWNER_CHAT_ID", 0) or 0)
+    chat_id = update.effective_chat.id if update.effective_chat else 0
+    if owner and chat_id != owner:
+        await update.message.reply_text("Команда только для владельца бота.")
+        return
+    arg = (context.args[0].strip() if context.args else "")
+    if not arg:
+        cur = _prematch_chat()
+        await update.message.reply_text(
+            f"Канал прематча: {cur or 'не задан (карточки идут только в личку)'}\n"
+            "Задать: /prematch -1001234567890")
+        return
+    if not (arg.startswith("-100") or arg.lstrip("-").isdigit()):
+        await update.message.reply_text("Нужен id канала числом, вида -1001234567890.")
+        return
+    _bind_prematch_chat(int(arg))
+    _note(f"прематч: канал задан вручную — {arg}")
+    await update.message.reply_text(f"✅ Канал прематча: {arg}. Пришлю туда ближайший прогноз.")
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Памятка «как читать прогнозы» — тот же текст, что закреплён в канале."""
     await update.message.reply_text(_cut(PIN_TEXT), parse_mode="Markdown")
@@ -3282,6 +3328,29 @@ def _start_ts(g: Game) -> float:
     return 0.0
 
 
+PREMARKET_CHAT_FILE = "prematch_chat.txt"
+
+
+def _prematch_chat() -> str:
+    """id канала для прематча: сначала секрет/переменная, потом файл в data/."""
+    env = (getattr(config, "PREMARKET_CHANNEL", "") or "").strip()
+    if env:
+        return env
+    try:
+        val = (config.DATA_DIR / PREMARKET_CHAT_FILE).read_text(encoding="utf-8").strip()
+        return val
+    except OSError:
+        return ""
+
+
+def _bind_prematch_chat(chat_id: int) -> None:
+    try:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        (config.DATA_DIR / PREMARKET_CHAT_FILE).write_text(str(chat_id), encoding="utf-8")
+    except OSError as e:
+        log.warning("не смог записать канал прематча: %s", e)
+
+
 def _prematch_text(p: "prematch.Pick") -> str:
     """Карточка предматчевой ставки: рынок, наша вероятность, запас."""
     icon = {"hockey": "🏒", "basketball": "🏀"}.get(p.sport, "⚽")
@@ -3314,7 +3383,7 @@ async def _publish_prematch(app: Application, text: str) -> list[tuple[int, int,
     Возвращает список отправленных постов, чтобы потом дописать в них итог.
     """
     entries: list[tuple[int, int, str, bool]] = []
-    channel = (getattr(config, "PREMARKET_CHANNEL", "") or "").strip()
+    channel = _prematch_chat()
     if channel:
         try:
             msg = await app.bot.send_message(channel, _cut(text), parse_mode="Markdown")
@@ -3545,8 +3614,8 @@ async def _post_init(app: Application) -> None:
                 name="prematch",
             )
             log.info("прематч: каждые %s с, канал %s", config.PREMARKET_INTERVAL,
-                     config.PREMARKET_CHANNEL or "не задан (только личка)")
-            _note(f"прематч: включён, канал {config.PREMARKET_CHANNEL or 'не задан'}")
+                     _prematch_chat() or "не задан (только личка)")
+            _note(f"прематч: включён, канал {_prematch_chat() or 'не задан'}")
         app.create_task(_catchup_daily(app))
     except Exception as e:
         log.warning("не удалось поставить сводку дня: %s", e)
@@ -3601,6 +3670,7 @@ def main() -> None:
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("games", cmd_games))
     app.add_handler(CommandHandler("today", cmd_today))
+    app.add_handler(CommandHandler("prematch", cmd_prematch))
     try:
         from telegram.ext import ChatMemberHandler
         app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
