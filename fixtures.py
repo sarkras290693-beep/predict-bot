@@ -18,17 +18,13 @@ from sources_espn import fetch_json
 ESPN = "https://site.api.espn.com/apis/site/v2/sports"
 TZ = ZoneInfo(config.SUMMARY_TZ)
 
-# Что показываем в расписании: спортивные «широкие» лиги, а не все 65 футбольных.
-SOCCER_SHOW = [
-    "eng.1", "esp.1", "ita.1", "ger.1", "fra.1", "rus.1",
-    "uefa.champions", "uefa.europa", "uefa.europa.conf",
-    "ned.1", "por.1", "tur.1", "bel.1", "sco.1",
-    "usa.1", "mex.1", "bra.1", "arg.1",
-    "jpn.1", "aus.1", "chn.1", "tha.1", "idn.1", "sgp.1", "ind.1",
-    "fifa.world", "fifa.worldq.afc", "fifa.worldq.conmebol",
-]
-BASKET_SHOW = ["nba", "wnba", "nbl", "ncaa", "fiba"]
-BASKET_SHOW = ["nba", "wnba", "nbl", "mens-college-basketball", "nba-development"]
+# Что показываем в расписании: все лиги, которые бот реально сканирует.
+# Список берём из config, чтобы расписание и лайв не расходились.
+SOCCER_SHOW = list(config.SOCCER_LEAGUES.keys())
+BASKET_SHOW = list(config.BASKETBALL_LEAGUES.keys())
+
+# Одновременных запросов к ESPN: лиг много, но без сотни потоков разом
+FIXTURE_CONCURRENCY = 14
 
 SPORT_ORDER = {"basketball": 0, "hockey": 1, "soccer": 2}
 SPORT_EMOJI = {"basketball": "🏀", "hockey": "🏒", "soccer": "⚽"}
@@ -84,7 +80,13 @@ async def fetch_today(session: aiohttp.ClientSession, day: Optional[date] = None
     for d in stamps:
         jobs.append(_scoreboard(session, "hockey", "nhl", d, "NHL", "hockey"))
 
-    res = await asyncio.gather(*jobs, return_exceptions=True)
+    sem = asyncio.Semaphore(FIXTURE_CONCURRENCY)
+
+    async def _guarded(job):
+        async with sem:
+            return await job
+
+    res = await asyncio.gather(*[_guarded(j) for j in jobs], return_exceptions=True)
     seen: set[tuple] = set()
     games: list[dict] = []
     for chunk in res:
@@ -112,7 +114,7 @@ def _status(g: dict) -> str:
     return "·"
 
 
-def fixtures_text(games: list[dict], limit: int = 45) -> str:
+def fixtures_text(games: list[dict], limit: int = 38) -> str:
     """Пост «что играют сегодня»: по виду спорта, по времени МСК."""
     day = datetime.now(TZ).date()
     if games:
@@ -126,7 +128,9 @@ def fixtures_text(games: list[dict], limit: int = 45) -> str:
     for g in games:
         groups.setdefault((g["sport"], g["league"]), []).append(g)
     shown = 0
-    for (sport, league), items in groups.items():
+    ordered = sorted(groups.items(),
+                     key=lambda kv: (SPORT_ORDER.get(kv[0][0], 9), -len(kv[1])))
+    for (sport, league), items in ordered:
         if shown >= limit:
             lines.append("…и ещё матчи — полный список командой /today")
             break
