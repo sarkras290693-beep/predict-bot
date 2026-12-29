@@ -25,11 +25,9 @@ TG_TOKEN="$(printf '%s' "$TG_TOKEN" | tr -d ' \r\n')"
 read -rsp "2) Вставь GitHub-токен (нужен, чтобы состояние сохранялось в репозиторий; Enter — пропустить): " GH_TOKEN; echo
 GH_TOKEN="$(printf '%s' "${GH_TOKEN:-}" | tr -d ' \r\n')"
 
-read -rp "3) Канал лайва [${LIVE_CHANNEL_DEFAULT}]: " LIVE_CHANNEL
-LIVE_CHANNEL="${LIVE_CHANNEL:-$LIVE_CHANNEL_DEFAULT}"
-
-read -rp "4) Канал прематча [${PM_CHANNEL_DEFAULT}]: " PM_CHANNEL
-PM_CHANNEL="${PM_CHANNEL:-$PM_CHANNEL_DEFAULT}"
+# каналы фиксированы: лайв и прематч — спрашивать нечего
+LIVE_CHANNEL="$LIVE_CHANNEL_DEFAULT"
+PM_CHANNEL="$PM_CHANNEL_DEFAULT"
 
 # ---------- проверки ----------
 say "Проверки (ничего не публикуется)"
