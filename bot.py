@@ -54,6 +54,7 @@ from sources_espn import (
     Game,
     fetch_json,
     fetch_basketball_games,
+    fetch_basketball_summary,
     fetch_nhl_games,
     fetch_nhl_summary,
     fetch_soccer_games,
@@ -611,7 +612,7 @@ async def _append_itog(app: Application, card: dict, tail: str, key: str,
     done = 0
     for chat_id, message_id in refs:
         if done:
-            await asyncio.sleep(1.2)   # Telegram: не больше ~1 правки в секунду на канал
+            await asyncio.sleep(1.7)   # Telegram: не больше ~1 правки в секунду на канал
         base = texts.get(f"{chat_id}:{message_id}") or card.get("text") or ""
         is_short = (f"{chat_id}:{message_id}" in (card.get("short") or [])
                     or ("РАСЧЁТ" not in base and bool(card.get("short") is None)))
@@ -640,6 +641,84 @@ async def _append_itog(app: Application, card: dict, tail: str, key: str,
             _note(f"итог не удалось дописать за 12 попыток: {key}")
             return True
         return False
+    return True
+
+
+async def _settle_by_summary(app: Application, state: "BotState", key: str, card: dict) -> bool:
+    """Матч ушёл из выдачи, а отрезок/матч уже закончился: считаем итог по протоколу.
+
+    Работает для всех видов спорта. Раньше умел только футбол, из-за чего
+    карточки баскетбола и хоккея (особенно предматчевые, которые играются
+    ночью и пропадают из списка при смене суток) оставались без итога.
+    """
+    meta = card.get("meta") or {}
+    src = meta.get("src") or {}
+    sport = meta.get("sport")
+    event_id = str(src.get("event_id") or meta.get("game_id") or "")
+    league_key = src.get("league_key") or ""
+    period = int(meta.get("period") or 0)
+    is_pre = bool(meta.get("prematch") or meta.get("pre") or period == 0)
+    if not event_id:
+        return False
+    session: aiohttp.ClientSession = app.bot_data.get("http")
+    if session is None:
+        return False
+
+    pts: Optional[tuple[int, int]] = None
+    try:
+        if sport == "soccer":
+            summ = await fetch_soccer_summary(session, league_key, event_id)
+            if not summ.get("completed"):
+                return False
+            halves = summ.get("halves") or {}
+            if is_pre:
+                if not halves:
+                    return False
+                pts = (sum(v[0] for v in halves.values()), sum(v[1] for v in halves.values()))
+            else:
+                v = halves.get(period) or halves.get(str(period))
+                if v is None:
+                    return False
+                pts = (int(v[0]), int(v[1]))
+        elif sport == "basketball":
+            summ = await fetch_basketball_summary(session, league_key, event_id)
+            if not summ.get("completed"):
+                return False
+            per = summ.get("periods") or {}
+            v = summ.get("final") if is_pre else (per.get(period) or per.get(str(period)))
+            if v is None:
+                return False
+            pts = (int(v[0]), int(v[1]))
+        elif sport == "hockey":
+            if not event_id:
+                return False
+            summ = await fetch_nhl_summary(session, event_id)
+            if not summ.get("completed"):
+                return False
+            per = summ.get("periods") or {}
+            v = summ.get("final") if is_pre else (per.get(period) or per.get(str(period)))
+            if v is None:
+                return False
+            pts = (int(v[0]), int(v[1]))
+        else:
+            return False
+    except Exception as e:
+        log.debug("протокол %s (%s): %s", key, sport, e)
+        return False
+
+    if pts is None:
+        return False
+    h, a = int(pts[0]), int(pts[1])
+    won = settler.evaluate(meta, h, a)
+    tail = settler.result_line(meta, h, a, won)
+    short_tail = settler.short_result_line(meta, h, a, won)
+    if not await _append_itog(app, card, tail, key, short_tail):
+        return False           # попробуем на следующем скане
+    _register_card_result(state, meta, won, h + a, card.get("ts"))
+    state.drop_card(key)
+    _note(f"итог по протоколу · {key} · {h}:{a} · "
+          f"{'зашло' if won else 'не зашло'}" + (" · прематч" if is_pre else ""))
+    log.info("итог по протоколу: %s — %d:%d", key, h, a)
     return True
 
 
@@ -832,12 +911,17 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
             continue                 # закрываются отдельно, по финальному протоколу
         g = by_id.get(str(meta.get("game_id")))
         if g is None:
-            # матч ушёл из выдачи — у футбола пробуем закрыть по протоколу
-            if meta.get("sport") == "soccer" and await _settle_soccer_by_summary(app, state, key, card):
-                continue
-            # иначе не держим карточку вечно
+            # матч ушёл из выдачи — пробуем закрыть по протоколу (любой вид спорта)
+            try:
+                if await _settle_by_summary(app, state, key, card):
+                    continue
+            except Exception:
+                log.exception("протокол %s", key)
+            # иначе не держим карточку вечно: но такую потерю видно в boot.log
             if time.time() - float(card.get("ts") or 0) > 6 * 3600:
                 log.warning("снимаю зависшую карточку: %s", key)
+                _note(f"карточка снята без итога (матч пропал из выдачи, "
+                      f"протокол не помог): {key}")
                 state.drop_card(key)
             continue
         if meta.get("market") not in settler.SETTLEABLE:
@@ -856,6 +940,7 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
                 continue
             _register_card_result(state, meta, won0, h0 + a0, card.get("ts"))
             state.drop_card(key)
+            _note(f"итог прематч · {key} · {h0}:{a0} · {'зашло' if won0 else 'не зашло'}")
             log.info("итог прематч: %s — %s (%d:%d)", key, "зашло" if won0 else "не зашло", h0, a0)
             continue
         final = settler.period_is_final(g, period)
@@ -889,6 +974,7 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
             continue          # не смогли обновить посты — попробуем на следующем скане
         _register_card_result(state, meta, won, h + a, card.get("ts"))
         state.drop_card(key)
+        _note(f"итог лайв · {key} · {h}:{a} · {'зашло' if won else 'не зашло'}")
         log.info("итог: %s — %s (%d:%d)", key, "зашло" if won else "не зашло", h, a)
 
 
@@ -3561,6 +3647,7 @@ async def prematch_scan(app: Application) -> None:
     horizon = float(config.PREMARKET_LOOKAHEAD_H) * 3600
     sports = tuple(getattr(config, "PREMARKET_SPORTS", ()))
     found: list["prematch.Pick"] = []
+    refs_by_game: dict[str, dict] = {}      # id матча -> служебные id (для протокола)
     for g in state.last_games:
         if g.state != "pre" or g.sport not in sports:
             continue
@@ -3592,6 +3679,7 @@ async def prematch_scan(app: Application) -> None:
         except Exception as e:
             log.warning("прематч %s: %s", g.id, e)
             continue
+        refs_by_game[str(g.id)] = dict(g.ref or {})
         for pk in picks:
             if pk.key in state.sent:
                 continue
@@ -3640,7 +3728,10 @@ async def prematch_scan(app: Application) -> None:
                 "stake": float(config.STAKE_RUB), "home": pk.home, "away": pk.away,
                 "league_ru": pk.league_ru, "grade": "B" if pk.edge >= 0.06 else "C",
                 "pre": True, "market_price": pk.price, "market_edge": pk.edge,
-                "prematch": True}
+                "prematch": True,
+                # нужно, чтобы закрыть карточку по протоколу, если матч пропадёт из выдачи
+                "src": {"event_id": str(pk.game_id),
+                        "league_key": str((refs_by_game.get(str(pk.game_id)) or {}).get("league_key") or "")}}
         state.add_card(pk.key, meta, entries)
         state.mark(pk.key)
         _need_sync()

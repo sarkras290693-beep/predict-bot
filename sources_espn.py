@@ -181,7 +181,16 @@ async def fetch_nhl_summary(session: aiohttp.ClientSession, event_id: str) -> di
         return cur[0] - prev[0], cur[1] - prev[1]
 
     periods: dict[int, tuple[int, int]] = {n: period_goals(n) for n in (1, 2, 3, 4)}
+    completed = False
+    try:
+        comp0 = ((data.get("header") or {}).get("competitions") or [{}])[0]
+        completed = bool(((comp0.get("status") or {}).get("type") or {}).get("completed"))
+    except Exception:
+        completed = False
+    last = max(period_scores) if period_scores else None
     return {
+        "completed": completed,
+        "final": period_scores.get(last) if last is not None else None,
         "p1": periods[1],
         "p2": periods[2],
         "p3": periods[3],
@@ -409,6 +418,12 @@ async def fetch_basketball_summary(session: aiohttp.ClientSession, league_key: s
     """Счёт по периодам из сводки (если есть linescores)."""
     url = config.ESPN_BASKETBALL_SUMMARY.format(lg=league_key, id=event_id)
     data = await fetch_json(session, url)
+    completed = False
+    try:
+        comp0 = ((data.get("header") or {}).get("competitions") or [{}])[0]
+        completed = bool(((comp0.get("status") or {}).get("type") or {}).get("completed"))
+    except Exception:
+        completed = False
     per: dict[int, tuple[int, int]] = {}
     for c in ((data.get("header") or {}).get("competitions") or [{}])[0].get("competitors", []):
         side = 0 if c.get("homeAway") == "home" else 1
@@ -419,7 +434,8 @@ async def fetch_basketball_summary(session: aiohttp.ClientSession, league_key: s
                 continue
             cur = per.get(i, (0, 0))
             per[i] = (val, cur[1]) if side == 0 else (cur[0], val)
-    return {"periods": per}
+    final = (sum(v[0] for v in per.values()), sum(v[1] for v in per.values())) if per else None
+    return {"periods": per, "completed": completed, "final": final}
 
 
 # ---------------------------------------------------------------------------
