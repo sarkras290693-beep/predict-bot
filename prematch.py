@@ -79,6 +79,13 @@ def _p_over_normal(mean: float, sd: float, line: float) -> float:
     return 0.5 * (1.0 - math.erf(z / math.sqrt(2.0)))
 
 
+def _p_eq(mean: float, line: float) -> float:
+    """Вероятность ровно line. На целых линиях (5, 6, 2) это возврат ставки."""
+    if line < 0 or abs(line - round(line)) > 1e-9:
+        return 0.0
+    return _pois(int(round(line)), mean)
+
+
 def _strength(gf: float, ga: float, gp: int, base: float) -> tuple[float, float]:
     if gp <= 0 or base <= 0:
         return 1.0, 1.0
@@ -270,13 +277,15 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
     k_cal = float(CALIB.get(sport, 1.0) or 1.0)
 
     def _add(kind: str, line: Optional[float], price: float,
-             p_model: float, p_market: float) -> None:
+             p_model: float, p_market: float, push: float = 0.0) -> None:
         p_use = blend * p_model + (1.0 - blend) * p_market
         if k_cal < 0.999:            # модель переоценивает себя — подтягиваем к 50/50
             p_use = 0.5 + (p_use - 0.5) * k_cal
         if p_use - p_market < min_gap:
             return
-        edge = p_use * price - 1.0
+        # на целой линии возможен возврат: часть ставок не играет, поэтому
+        # перевес умножаем на долю «играющих» исходов
+        edge = (1.0 - min(0.9, push)) * (p_use * price - 1.0)
         max_edge = float(getattr(config, "PREMARKET_MAX_EDGE", 0.15))
         if edge < min_edge or edge > max_edge:
             return
@@ -284,16 +293,22 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
             sport=sport, league_ru=league_ru, home=home, away=away, start_ts=start_ts,
             market=kind, line=line, p=p_use, p_model=p_model, p_market=p_market,
             price=price, edge=edge, bet_text=_bet_text(sport, kind, line),
-            why=_why_text(sport, exp_h, exp_a, mean), game_id=game_id))
+            why=(_why_text(sport, exp_h, exp_a, mean)
+                 + f" · по модели ставка проходит в {p_use * 100:.0f}% случаев"),
+            game_id=game_id))
 
     for g in groups:
         if g["kind"] == "total":
             probs = devig([g["over"], g["under"]])
             if len(probs) != 2:
                 continue
-            pm_over = p_over(g["line"])
-            _add("total_over", g["line"], g["over"], pm_over, probs[0])
-            _add("total_under", g["line"], g["under"], 1.0 - pm_over, probs[1])
+            line = float(g["line"])
+            push = _p_eq(mean, line)          # ровно линия = возврат ставки
+            live = max(1e-6, 1.0 - push)      # доля исходов, где ставка реально играет
+            over_win = p_over(line)           # P(больше линии)
+            under_win = max(0.0, 1.0 - over_win - push)   # P(меньше линии)
+            _add("total_over", line, g["over"], over_win / live, probs[0], push)
+            _add("total_under", line, g["under"], under_win / live, probs[1], push)
         else:
             keys = ["home", "away"] + (["draw"] if g.get("draw") else [])
             probs = devig([g[k] for k in keys])
@@ -318,10 +333,13 @@ def _fmt_line(x: float) -> str:
 
 def _bet_text(sport: str, kind: str, line: Optional[float]) -> str:
     unit = {"soccer": "голов", "hockey": "шайб", "basketball": "очков"}.get(sport, "")
+    push = ""
+    if line is not None and abs(float(line) - round(float(line))) < 1e-9:
+        push = f" (при {_fmt_line(float(line))} — возврат)"   # целая линия
     if kind == "total_over":
-        return f"ТБ {_fmt_line(float(line))} {unit} за матч"
+        return f"ТБ {_fmt_line(float(line))} {unit} за матч{push}"
     if kind == "total_under":
-        return f"ТМ {_fmt_line(float(line))} {unit} за матч"
+        return f"ТМ {_fmt_line(float(line))} {unit} за матч{push}"
     if kind == "win_home":
         return "победа хозяев"
     return "победа гостей"
