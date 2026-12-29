@@ -1447,7 +1447,14 @@ def _why_line(meta: dict) -> str:
     if not sig:
         sig = (meta.get("why_extra") or "").strip()
     if sig:
-        sig = _short_bet_text(sig, 62).rstrip(".")
+        # длинную строку режем по границе блоков « · », а не посреди слова:
+        # иначе в канале висело «давление 63/37 ·…, по модели ждём»
+        if len(sig) > 62:
+            cut = sig[:62]
+            if " · " in cut:
+                cut = cut.rsplit(" · ", 1)[0]
+            sig = cut
+        sig = sig.rstrip(" ·,….")
         parts.append(sig[0].lower() + sig[1:] if sig else sig)
     exp = meta.get("exp")
     if exp:
