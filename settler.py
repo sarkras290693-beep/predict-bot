@@ -16,7 +16,8 @@ from typing import Any, Optional
 
 # какие рынки можно закрыть по счёту отрезка (остальные просто снимаем)
 SETTLEABLE = {"total_over", "total_under", "it_home_over", "it_away_over", "home_more",
-              "away_more", "both_min", "goal_in_period", "btts"}
+              "away_more", "both_min", "goal_in_period", "btts",
+              "hand_home", "hand_away"}
 
 
 def _plural(n: int, one_: str, few: str, many: str) -> str:
@@ -101,6 +102,10 @@ def evaluate(meta: dict, h: int, a: int) -> bool:
         return (h + a) > 0
     if m == "btts":
         return h > 0 and a > 0
+    if m == "hand_home":
+        return h + line > a
+    if m == "hand_away":
+        return a + line > h
     return False
 
 

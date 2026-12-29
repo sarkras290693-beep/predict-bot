@@ -79,6 +79,47 @@ def _p_over_normal(mean: float, sd: float, line: float) -> float:
     return 0.5 * (1.0 - math.erf(z / math.sqrt(2.0)))
 
 
+def _norm_p_over(mu: float, sd: float, line: float) -> float:
+    """P(X > line) для нормального распределения."""
+    if sd <= 0:
+        return 1.0 if mu > line else 0.0
+    z = (line - mu) / sd
+    return max(0.0, min(1.0, 0.5 * (1.0 - math.erf(z / math.sqrt(2.0)))))
+
+
+def _norm_p_eq(mu: float, sd: float, line: float) -> float:
+    """Плотность в точке — вероятность «ровно линия» для целых линий."""
+    if sd <= 0:
+        return 0.0
+    z = (line - mu) / sd
+    return math.exp(-0.5 * z * z) / (sd * math.sqrt(2.0 * math.pi))
+
+
+def _spread_probs(exp_h: float, exp_a: float, hp: float) -> tuple[float, float]:
+    """Вероятности по форе hp на хозяев: (шанс хозяев, шанс возврата).
+
+    Считаем по совместному распределению голов: хозяева выигрывают фору, если
+    h - a + hp > 0, возврат — если ровно ноль.
+    """
+    win = push = 0.0
+    top = 11
+    for h in range(top):
+        ph = _pois(h, exp_h)
+        if ph < 1e-9:
+            continue
+        for a in range(top):
+            pr = ph * _pois(a, exp_a)
+            d = h - a + hp
+            if d > 1e-9:
+                win += pr
+            elif abs(d) <= 1e-9:
+                push += pr
+    total = sum(_pois(h, exp_h) for h in range(top)) * sum(_pois(a, exp_a) for a in range(top))
+    if total <= 0:
+        return 0.0, 0.0
+    return win / total, push / total
+
+
 def _p_eq(mean: float, line: float) -> float:
     """Вероятность ровно line. На целых линиях (5, 6, 2) это возврат ставки."""
     if line < 0 or abs(line - round(line)) > 1e-9:
@@ -135,17 +176,23 @@ def devig(prices: list[float]) -> list[float]:
 
 async def market_groups(session, sport: str, league_ru: str,
                         home: str, away: str) -> list[dict]:
-    """Предматчевые рынки матча, сгруппированные по линии."""
+    """Предматчевые рынки матча: тоталы, исход, ИТ каждой команды, фора, «обе забьют»."""
     markets = await sources_odds.match_markets(session, sport, league_ru, home, away)
     totals: dict[float, dict] = {}
+    tt: dict[tuple[str, float], dict] = {}
     ml: dict = {}
+    spreads: list[dict] = []
+
+    def _dec(pr) -> Optional[float]:
+        return sources_odds.american_to_decimal(pr.get("price"))
+
     for m in markets:
         typ = m.get("type")
         prices = m.get("prices") or []
         if typ == "moneyline":
             for pr in prices:
                 side = pr.get("designation")
-                dec = sources_odds.american_to_decimal(pr.get("price"))
+                dec = _dec(pr)
                 if dec and side in ("home", "away", "draw"):
                     ml[side] = dec
         elif typ == "total":
@@ -153,21 +200,59 @@ async def market_groups(session, sport: str, league_ru: str,
             if line is None:
                 continue
             line = float(line)
-            # ¼ и ¾ линии (2.25, 2.75) дают половину выигрыша — такие не берём
-            if abs(line * 2 - round(line * 2)) > 1e-6:
+            if abs(line * 2 - round(line * 2)) > 1e-6:      # 2.25 / 2.75 — половина выигрыша
                 continue
             row = totals.setdefault(line, {})
             for pr in prices:
-                side = pr.get("designation")
-                dec = sources_odds.american_to_decimal(pr.get("price"))
-                if dec and side in ("over", "under"):
-                    row[side] = dec
+                dec = _dec(pr)
+                if dec and pr.get("designation") in ("over", "under"):
+                    row[pr["designation"]] = dec
+        elif typ == "team_total":
+            key = str(m.get("key") or "")
+            side = "home" if key.endswith(";home") else ("away" if key.endswith(";away") else "")
+            line = next((p.get("points") for p in prices if p.get("points") is not None), None)
+            if not side or line is None:
+                continue
+            line = float(line)
+            if abs(line * 2 - round(line * 2)) > 1e-6:
+                continue
+            row = tt.setdefault((side, line), {})
+            for pr in prices:
+                dec = _dec(pr)
+                if dec and pr.get("designation") in ("over", "under"):
+                    row[pr["designation"]] = dec
+        elif typ == "spread":
+            got = {}
+            for pr in prices:
+                dec = _dec(pr)
+                if dec and pr.get("designation") in ("home", "away"):
+                    got[pr["designation"]] = (dec, pr.get("points"))
+            if "home" in got and "away" in got and got["home"][1] is not None:
+                hp = float(got["home"][1])
+                if abs(hp * 2 - round(hp * 2)) <= 1e-6:     # ¼-фору пропускаем
+                    spreads.append({"kind": "spread", "line": hp,
+                                    "home": got["home"][0], "away": got["away"][0]})
+
     out: list[dict] = []
     for line, row in sorted(totals.items()):
         if "over" in row and "under" in row:
             out.append({"kind": "total", "line": line, **row})
+    for (side, line), row in sorted(tt.items()):
+        if "over" in row and "under" in row:
+            out.append({"kind": "team_total", "line": line, "side": side, **row})
+    out.extend(spreads)
     if ml.get("home") and ml.get("away"):
         out.append({"kind": "ml", **ml})
+
+    # «обе забьют»: у Pinnacle своего рынка нет, но его можно собрать из ИТ 0.5
+    if sport == "soccer":
+        ph = tt.get(("home", 0.5))
+        pa = tt.get(("away", 0.5))
+        if ph and pa:
+            dh = devig([ph["over"], ph["under"]])
+            da = devig([pa["over"], pa["under"]])
+            if len(dh) == 2 and len(da) == 2:
+                out.append({"kind": "btts", "p_market": dh[0] * da[0], "derived": True})
     return out
 
 
@@ -289,6 +374,8 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
         max_edge = float(getattr(config, "PREMARKET_MAX_EDGE", 0.15))
         if edge < min_edge or edge > max_edge:
             return
+        if p_use < 0.20 or price > 5.5:      # слишком маловероятное — не публикуем
+            return
         picks.append(Pick(
             sport=sport, league_ru=league_ru, home=home, away=away, start_ts=start_ts,
             market=kind, line=line, p=p_use, p_model=p_model, p_market=p_market,
@@ -297,8 +384,36 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
                  + f" · по модели ставка проходит в {p_use * 100:.0f}% случаев"),
             game_id=game_id))
 
+    # фора: разницу голов/очков подтягиваем к рыночной — иначе модель даёт
+    # фантастический перевес на андердогах, как когда-то с тоталами
+    spreads = [g for g in groups if g["kind"] == "spread"]
+    mkt_margin = None
+    if spreads:
+        best = None
+        for g in spreads:
+            pr = devig([g["home"], g["away"]])
+            if len(pr) != 2:
+                continue
+            d = abs(pr[0] - 0.5)
+            if best is None or d < best[1]:
+                best = (float(g["line"]), d)     # фора при 50/50 = минус ожидаемая разница
+        if best is not None:
+            mkt_margin = -best[0]
+    margin_cap = {"basketball": 3.5, "soccer": 0.45, "hockey": 0.35}.get(sport, 0.45)
+    mu_m = exp_h - exp_a
+    if mkt_margin is not None and abs(mu_m - mkt_margin) > margin_cap:
+        target = mkt_margin + math.copysign(margin_cap, mu_m - mkt_margin)
+        shift = (target - mu_m) / 2.0
+        new_h, new_a = exp_h + shift, exp_a - shift
+        if new_h > 0.05 and new_a > 0.05:
+            exp_h, exp_a = new_h, new_a
+
+    sd_team = max(6.0, 0.105 * max(exp_h, exp_a)) if sport == "basketball" else 0.0
+    sd_margin = max(8.0, 0.065 * mean) if sport == "basketball" else 0.0
+
     for g in groups:
-        if g["kind"] == "total":
+        kind = g["kind"]
+        if kind == "total":
             probs = devig([g["over"], g["under"]])
             if len(probs) != 2:
                 continue
@@ -309,6 +424,46 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
             under_win = max(0.0, 1.0 - over_win - push)   # P(меньше линии)
             _add("total_over", line, g["over"], over_win / live, probs[0], push)
             _add("total_under", line, g["under"], under_win / live, probs[1], push)
+        elif kind == "team_total":
+            probs = devig([g["over"], g["under"]])
+            if len(probs) != 2:
+                continue
+            line = float(g["line"])
+            side = g["side"]
+            exp_team = exp_h if side == "home" else exp_a
+            if sport == "basketball":
+                over_win = _norm_p_over(exp_team, sd_team, line)
+                push = _norm_p_eq(exp_team, sd_team, line) \
+                    if abs(line - round(line)) < 1e-9 else 0.0
+            else:
+                over_win = _p_over(exp_team, line)
+                push = _p_eq(exp_team, line)
+            live = max(1e-6, 1.0 - push)
+            _add("it_home_over" if side == "home" else "it_away_over", line,
+                 g["over"], over_win / live, probs[0], push)
+        elif kind == "spread":
+            hp = float(g["line"])
+            probs = devig([g["home"], g["away"]])
+            if len(probs) != 2:
+                continue
+            if sport == "basketball":
+                mu_m = exp_h - exp_a
+                win_home = _norm_p_over(mu_m, sd_margin, -hp)
+                push = _norm_p_eq(mu_m, sd_margin, -hp) \
+                    if abs(hp - round(hp)) < 1e-9 else 0.0
+            else:
+                win_home, push = _spread_probs(exp_h, exp_a, hp)
+            win_away = max(0.0, 1.0 - win_home - push)
+            live = max(1e-6, 1.0 - push)
+            _add("hand_home", hp, g["home"], win_home / live, probs[0], push)
+            _add("hand_away", -hp, g["away"], win_away / live, probs[1], push)
+        elif kind == "btts":
+            pm_btts = float(g.get("p_market") or 0.0)
+            if not (0.02 < pm_btts < 1.0):
+                continue
+            p_model = max(0.0, min(1.0, (1.0 - math.exp(-exp_h)) * (1.0 - math.exp(-exp_a))))
+            # своего рынка у Pinnacle нет — цену собираем из ИТ 0.5, так и подписываем
+            _add("btts", None, 1.0 / pm_btts, p_model, pm_btts)
         else:
             keys = ["home", "away"] + (["draw"] if g.get("draw") else [])
             probs = devig([g[k] for k in keys])
@@ -336,12 +491,25 @@ def _bet_text(sport: str, kind: str, line: Optional[float]) -> str:
     push = ""
     if line is not None and abs(float(line) - round(float(line))) < 1e-9:
         push = f" (при {_fmt_line(float(line))} — возврат)"   # целая линия
+    elif line is not None and abs(float(line) * 2 - round(float(line) * 2)) < 1e-9:
+        push = ""
     if kind == "total_over":
         return f"ТБ {_fmt_line(float(line))} {unit} за матч{push}"
     if kind == "total_under":
         return f"ТМ {_fmt_line(float(line))} {unit} за матч{push}"
     if kind == "win_home":
         return "победа хозяев"
+    if kind == "win_away":
+        return "победа гостей"
+    if kind == "it_home_over":
+        return f"ИТ1 больше {_fmt_line(float(line))} {unit}{push}"
+    if kind == "it_away_over":
+        return f"ИТ2 больше {_fmt_line(float(line))} {unit}{push}"
+    if kind in ("hand_home", "hand_away"):
+        who = "хозяев" if kind == "hand_home" else "гостей"
+        return f"фора {float(line):+g} на {who}{push}"
+    if kind == "btts":
+        return "обе забьют"
     return "победа гостей"
 
 

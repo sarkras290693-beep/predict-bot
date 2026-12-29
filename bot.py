@@ -3457,7 +3457,8 @@ def _prematch_text(p: "prematch.Pick") -> str:
         f"🎯 *БЕРЁМ: {p.bet_text}*",
         f"💰 кф {p.price:.2f} · наша {p.p * 100:.0f}% · "
         f"{stake:,.0f} ₽ → {payout:,.0f} ₽".replace(",", " "),
-        f"📊 рынок даёт {p.p_market * 100:.0f}% · запас {p.edge * 100:+.0f}%".replace("-", "−"),
+        f"📊 рынок даёт {p.p_market * 100:.0f}% · запас {p.edge * 100:+.0f}%".replace("-", "−")
+        + (" · цена собрана из ИТ Pinnacle" if p.market == "btts" else ""),
         f"🧮 {p.why}",
         "",
         "_модель проверяется: считаем по таблицам, сверяем с рынком_",
@@ -3599,21 +3600,40 @@ async def prematch_scan(app: Application) -> None:
     sent_now = 0
     # один матч — одна предматчевая карточка в сутки: линия успевает съехать,
     # и без этого по одному матчу выходило по две ставки подряд
-    seen_games: set[str] = {
-        str((c.get("meta") or {}).get("game_id"))
-        for c in state.cards.values() if (c.get("meta") or {}).get("prematch")
-    }
+    per_game: dict[str, int] = {}
+    for c in state.cards.values():
+        m = c.get("meta") or {}
+        if m.get("prematch"):
+            gid = str(m.get("game_id"))
+            per_game[gid] = per_game.get(gid, 0) + 1
+    MAX_PER_GAME = 2
+    used_family: dict[str, set[str]] = {}
+
+    def _family(pk) -> str:
+        """Семья рынка: тотал, фора хозяев, ИТ гостей и т.п. Одна ставка на семью."""
+        k = pk.market
+        if k in ("total_over", "total_under"):
+            return "total"
+        for pref in ("hand_", "it_", "win_"):
+            if k.startswith(pref):
+                return k[:len(pref)] + (k.split("_")[1] if len(k.split("_")) > 1 else "")
+        return k
     for pk in found:
         if int(state.sent.get(today_key) or 0) + sent_now >= int(config.PREMARKET_MAX_PER_DAY):
             break
-        if pk.game_id in seen_games:      # одна ставка на матч
+        if per_game.get(pk.game_id, 0) >= MAX_PER_GAME:   # не заваливаем один матч
+            continue
+        fam = used_family.setdefault(pk.game_id, set())
+        if _family(pk) in fam:            # та же фора/тотал другой линией — не надо
             continue
         text = _prematch_text(pk)
         entries = await _publish_prematch(app, text)
         if not entries:
             continue
         market_map = {"total_over": "total_over", "total_under": "total_under",
-                      "win_home": "home_more", "win_away": "away_more"}
+                      "win_home": "home_more", "win_away": "away_more",
+                      "it_home_over": "it_home_over", "it_away_over": "it_away_over",
+                      "btts": "btts", "hand_home": "hand_home", "hand_away": "hand_away"}
         meta = {"sport": pk.sport, "game_id": pk.game_id, "period": 0, "start_ts": pk.start_ts,
                 "period_label": "матча", "market": market_map.get(pk.market, pk.market),
                 "line": pk.line, "bet_text": pk.bet_text, "p": pk.p,
@@ -3624,7 +3644,8 @@ async def prematch_scan(app: Application) -> None:
         state.add_card(pk.key, meta, entries)
         state.mark(pk.key)
         _need_sync()
-        seen_games.add(pk.game_id)
+        per_game[pk.game_id] = per_game.get(pk.game_id, 0) + 1
+        used_family.setdefault(pk.game_id, set()).add(_family(pk))
         sent_now += 1
         state.sent[today_key] = int(state.sent.get(today_key) or 0) + 1
         _note(f"прематч · {pk.league_ru} · {pk.home} — {pk.away} · {pk.bet_text} · "
