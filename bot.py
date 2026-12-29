@@ -85,7 +85,8 @@ PIN_TEXT = """📌 *КАК ЧИТАТЬ ПРОГНОЗЫ «СПОРТИВНЫЙ 
 • Первая строка — счёт прямо сейчас
 • Вторая — лига и отрезок (период / четверть / тайм)
 • 🎯 *БЕРЁМ* — сама ставка: ТБ — тотал больше, ТМ — тотал меньше, «гол в периоде» — хотя бы одна шайба до конца периода
-• 💰 кф — *честный* коэффициент (1 ÷ вероятность модели). Если у букмекера кэф выше — ставка выгоднее, чем считает модель. Дальше выплата при заходе со ставки 1 500 ₽
+• 💰 кф — *реальный* коэффициент Pinnacle на этот рынок, не выдумка модели. Выплата считается по нему. Если Pinnacle цену не даёт — пишем «по модели от X» и это расчётная цифра
+• 📉 «по модели выгодно от X» — граница: брать есть смысл только если в вашей конторе кф не ниже этого, иначе перевеса уже нет
 • 🟢 A · сильная / 🟡 B · рабочая / 🟠 C · наблюдение — качество сигнала. A — статистически сильные, C — под наблюдением, такую можно спокойно пропустить
 • *Почему* — на чём основан прогноз: броски, удары, темп и ожидание модели на отрезок
 
@@ -1370,7 +1371,8 @@ def _short_text(meta: dict) -> str:
         when = f"{when} · счёт отрезка {seg_h}:{seg_a}"
 
     p = float(meta.get("p") or 0.0)
-    odds = (1.0 / p) if p > 0.02 else 0.0
+    price = float(meta.get("market_price") or 0.0)      # реальная цена Pinnacle
+    odds = price if price > 0 else ((1.0 / p) if p > 0.02 else 0.0)
     stake = float(meta.get("stake") or config.STAKE_RUB)
     payout = stake * odds if odds else 0.0
     gmark = {"A": "🟢 A · сильная", "B": "🟡 B · рабочая",
@@ -1381,8 +1383,16 @@ def _short_text(meta: dict) -> str:
         lines.append(when)
     lines.append(f"🎯 БЕРЁМ: {_short_bet(meta)}")
     if odds:
-        lines.append(f"💰 минимум {odds:.2f} · {p * 100:.0f}% · "
+        word = "кф" if price > 0 else "по модели от"
+        lines.append(f"💰 {word} {odds:.2f} · {p * 100:.0f}% · "
                      f"{stake:,.0f} ₽ → {payout:,.0f} ₽".replace(",", " "))
+        if price > 0 and p > 0.02:
+            fair = 1.0 / p
+            gap = price / fair - 1.0
+            if gap < -0.005:
+                lines.append(f"📉 по модели выгодно от {fair:.2f} — сейчас ниже")
+            elif gap > 0.005:
+                lines.append(f"📉 выгоднее расчётного на {gap * 100:.0f}%")
     if gmark:
         lines.append(gmark)
     why = _why_line(meta)
@@ -1653,7 +1663,7 @@ def _pick_block(pick: str, p: float, short: str,
     note = _count_note(pick)
     if note:
         lines.append(f"📌 Считаем: {note}")
-    lines.append(f"💰 минимум {_odds(p)} ┃ 🎲 {pct(p)} ┃ {mark} {_confidence_word(p)}")
+    lines.append(f"💰 по модели от {_odds(p)} ┃ 🎲 {pct(p)} ┃ {mark} {_confidence_word(p)}")
     alt_txt = [f"{l} — {pct(pp)}" for l, pp, *_ in alts if pp >= 0.35][:2]
     if alt_txt:
         lines.append("🧩 Ещё на столе: " + " ▫️ ".join(alt_txt))
@@ -2518,7 +2528,7 @@ async def _apply_market(app: Application, meta: dict) -> Optional[float]:
 
 
 def _odds_market_line(meta: dict) -> str:
-    """Строка «рынок: кф X · запас Y%» — если цена рынка известна."""
+    """Строка про цену: от какого кф ставка выгодна и что даёт рынок."""
     price = (meta or {}).get("market_price")
     if not price:
         return ""
@@ -2528,19 +2538,37 @@ def _odds_market_line(meta: dict) -> str:
         tail = f" · запас {float(edge) * 100:+.0f}%".replace("-", "−")
     if (meta or {}).get("no_channel"):
         tail += " · в канал не даём"
-    return f"📉 рынок: кф {float(price):.2f}{tail}"
+    p = float((meta or {}).get("p") or 0.0)
+    fair = f"{1.0 / p:.2f}" if p > 0.02 else "—"
+    return f"📉 по модели выгодно от {fair}{tail}"
 
 
 def _inject_market(text: str, meta: dict) -> str:
-    """Вставляем строку рынка сразу после строки с деньгами."""
+    """Ставим в карточку реальный кф Pinnacle и пересчитываем выплату по нему.
+
+    Раньше в 💰 стоял расчётный («честный») кф модели: в конторе он почти всегда
+    другой, и читатель шёл ставить по цифре, которой нет. Теперь в карточке цена
+    рынка, а расчётная остаётся ориентиром «от какого кф брать».
+    """
     extra = _odds_market_line(meta)
-    if not extra or "📉 рынок:" in text:
+    if not extra or "📉 по модели выгодно" in text:
         return text
+    price = float((meta or {}).get("market_price") or 0.0)
+    stake = float((meta or {}).get("stake") or config.STAKE_RUB)
     lines = text.split("\n")
     for i, ln in enumerate(lines):
-        if ln.startswith("💰"):
-            lines.insert(i + 1, extra)
-            return "\n".join(lines)
+        if not ln.startswith("💰"):
+            continue
+        if price > 0 and "по модели от" in ln:
+            new_ln = re.sub(r"по модели от [\d.,]+",
+                            f"кф {price:.2f} · Pinnacle", ln, count=1)
+            if "→" in new_ln:      # пересчитываем выплату по реальной цене
+                new_ln = re.sub(r"→ [\d\s\u00a0]+ ₽",
+                                f"→ {stake * price:,.0f} ₽".replace(",", " "),
+                                new_ln, count=1)
+            lines[i] = new_ln
+        lines.insert(i + 1, extra)
+        return "\n".join(lines)
     return text
 
 
@@ -2554,6 +2582,11 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
     state: BotState = app.bot_data["state"]
     price = await _apply_market(app, meta)
     edge = (meta or {}).get("market_edge")
+    if price and price < float(config.MIN_ODDS) - 1e-9:
+        # правило «кф не ниже 1.50» считаем по реальной цене, а не по расчётной
+        meta["no_channel"] = True
+        _log_skip(key, f"рынок даёт кф {price:.2f} — ниже {config.MIN_ODDS:.2f}, "
+                       f"только в личку {what} · {key}")
     if price and edge is not None and float(edge) < float(config.MARKET_MIN_EDGE):
         bad = f"рынок даёт кф {price:.2f}: запас {float(edge) * 100:+.0f}%"
         if float(edge) < float(getattr(config, "MARKET_SKIP_EDGE", -0.12)):
