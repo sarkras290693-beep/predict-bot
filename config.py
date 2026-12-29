@@ -301,6 +301,9 @@ MIN_GRADE = os.environ.get("MIN_GRADE", "B")
 TENNIS_ENABLED = os.environ.get("TENNIS_ENABLED", "1") == "1"
 
 STAKE_RUB = int(os.environ.get("STAKE_RUB", "1500"))   # «эталонная» ставка для расчёта выигрыша в карточках
+# Банк, от которого считаем деньги в отчётах (владелец: 100 000 ₽).
+# Ставка 1 500 ₽ = 1.5% банка — умеренно; в карточке показываем выплату по ставке.
+BANK_RUB = int(os.environ.get("BANK_RUB", "100000"))
 
 SUMMARY_HOUR = int(os.environ.get("SUMMARY_HOUR", "10"))
 SUMMARY_MINUTE = int(os.environ.get("SUMMARY_MINUTE", "0"))

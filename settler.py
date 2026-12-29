@@ -444,6 +444,22 @@ def summary_text(days: dict, title: str = "ИТОГИ ДНЯ", epoch: float = 0.
                       f"└ {won}/{len(fresh)} · {won / len(fresh) * 100:.0f}% · "
                       f"{mark} ROI {(ret - staked) / staked * 100:+.0f}%"]
 
+    # банк: от какой суммы считаем деньги. Ставка — фиксированная доля банка,
+    # поэтому в отчёте видно и старт, и текущий размер (владелец: 100 000 ₽).
+    try:
+        import config as _cfg
+        bank = float(getattr(_cfg, "BANK_RUB", 0) or 0)
+        stake = float(getattr(_cfg, "STAKE_RUB", 0) or 0)
+    except Exception:
+        bank = stake = 0.0
+    if bank > 0 and total.get("staked"):
+        money = (float(total["returned"]) - float(total["staked"])) * stake
+        mark = "🟢" if money >= 0 else "🔴"
+        money_txt = f"{money:+,.0f}".replace(",", " ")
+        lines += ["", "🏦 *Банк*",
+                  f"└ старт {bank:,.0f} ₽ → сейчас {bank + money:,.0f} ₽ · {mark} {money_txt} ₽".replace(",", " "),
+                  f"└ ставка {stake:,.0f} ₽ = {stake / bank * 100:.1f}% банка".replace(",", " ")]
+
     if total["cards"] > day["cards"]:
         lines += ["", "📚 *За всё время*"] + block(total)
 
