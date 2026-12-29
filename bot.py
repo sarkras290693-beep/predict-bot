@@ -27,7 +27,8 @@ try:                                     # python-telegram-bot умеет отд
 except Exception:                        # pragma: no cover
     class RetryAfter(TelegramError):     # type: ignore
         retry_after = 5
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import (Application, CommandHandler, ContextTypes,
+                           MessageHandler, filters)
 
 import config
 import fixtures
@@ -2990,6 +2991,16 @@ async def scan(app: Application) -> None:
 # Команды
 # ---------------------------------------------------------------------------
 
+async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Любой пост в канале, где бот админ, — заодно узнаём id канала."""
+    msg = getattr(update, "channel_post", None) or getattr(update, "edited_channel_post", None)
+    if msg is None:
+        return
+    chat = msg.chat
+    _note(f"пост в канале {chat.id} «{getattr(chat, 'title', '') or chat.type}»")
+    log.info("пост в канале %s (%s)", chat.id, chat.title)
+
+
 async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Ловим момент, когда бота добавляют в канал/чат: пишем id в лог бота."""
     cm = getattr(update, "my_chat_member", None) or getattr(update, "chat_member", None)
@@ -3593,8 +3604,10 @@ def main() -> None:
     try:
         from telegram.ext import ChatMemberHandler
         app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+        app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_channel_post))
+        app.add_handler(MessageHandler(filters.UpdateType.EDITED_CHANNEL_POST, on_channel_post))
     except Exception as e:
-        log.warning("обработчик добавления в чат: %s", e)
+        log.warning("обработчики канала: %s", e)
     app.add_handler(CommandHandler("predict", cmd_predict))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("channel", cmd_channel))
