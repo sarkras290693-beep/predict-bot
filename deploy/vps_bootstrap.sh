@@ -18,11 +18,19 @@ say() { echo; echo "=== $1 ==="; }
 say "Установка бота на этот сервер"
 
 # ---------- ввод данных ----------
-read -rsp "1) Вставь TELEGRAM_BOT_TOKEN (ввод не отображается): " TG_TOKEN; echo
-[ -z "${TG_TOKEN:-}" ] && { echo "Пусто — выходим."; exit 1; }
+# токен можно передать переменной TG_TOKEN, или положить в /root/.tgt — тогда вопросов нет вовсе
+if [ -z "${TG_TOKEN:-}" ] && [ -s /root/.tgt ]; then
+  TG_TOKEN="$(tr -d ' \r\n' < /root/.tgt)"
+fi
+if [ -z "${TG_TOKEN:-}" ]; then
+  read -rsp "1) Вставь TELEGRAM_BOT_TOKEN (ввод не отображается): " TG_TOKEN; echo
+fi
+[ -z "${TG_TOKEN:-}" ] && { echo "Токен не задан — выходим."; exit 1; }
 TG_TOKEN="$(printf '%s' "$TG_TOKEN" | tr -d ' \r\n')"
 
-read -rsp "2) Вставь GitHub-токен (нужен, чтобы состояние сохранялось в репозиторий; Enter — пропустить): " GH_TOKEN; echo
+if [ -z "${GH_TOKEN:-}" ] && [ -s /root/.ght ]; then
+  GH_TOKEN="$(tr -d ' \r\n' < /root/.ght)"
+fi
 GH_TOKEN="$(printf '%s' "${GH_TOKEN:-}" | tr -d ' \r\n')"
 
 # каналы фиксированы: лайв и прематч — спрашивать нечего
