@@ -35,6 +35,7 @@ import settler
 import sources_tennis
 import sources_euroleague
 import sources_odds
+import prematch
 import signals
 from predictor import (
     QuarterForecast,
@@ -829,6 +830,20 @@ async def settle_open_cards(app: Application, games: list[Game]) -> None:
             state.drop_card(key)   # «гол в ближ. 5 мин» по счёту отрезка не проверить
             continue
         period = int(meta.get("period") or 0)
+        if period == 0 and meta.get("prematch"):
+            # предматчевая карточка: считаем по финальному счёту матча
+            if g.state != "post" or g.home_score is None or g.away_score is None:
+                continue
+            h0, a0 = int(g.home_score), int(g.away_score)
+            won0 = settler.evaluate(meta, h0, a0)
+            tail0 = settler.result_line(meta, h0, a0, won0)
+            short0 = settler.short_result_line(meta, h0, a0, won0)
+            if not await _append_itog(app, card, tail0, key, short0):
+                continue
+            _register_card_result(state, meta, won0, h0 + a0, card.get("ts"))
+            state.drop_card(key)
+            log.info("итог прематч: %s — %s (%d:%d)", key, "зашло" if won0 else "не зашло", h0, a0)
+            continue
         final = settler.period_is_final(g, period)
         if not final and meta.get("sport") == "hockey" \
                 and "перерыв" in (g.status_text or "").lower():
@@ -2233,6 +2248,8 @@ def _auto_calib(state: BotState) -> dict[str, float]:
     q = _qepoch(state)
     rows: dict[str, list[dict]] = {}
     for r in state.stats.get("results") or []:
+        if r.get("pre"):
+            continue               # предматч считаем отдельно: другая механика
         if float(r.get("ts") or 0.0) < q:
             continue
         if not (0.02 < float(r.get("p") or 0.0) < 1.0):
@@ -2940,6 +2957,17 @@ async def scan(app: Application) -> None:
 # Команды
 # ---------------------------------------------------------------------------
 
+async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Ловим момент, когда бота добавляют в канал/чат: пишем id в лог бота."""
+    cm = getattr(update, "my_chat_member", None) or getattr(update, "chat_member", None)
+    if cm is None:
+        return
+    chat = cm.chat
+    status = getattr(cm.new_chat_member, "status", "")
+    _note(f"бот в чате {chat.id} «{getattr(chat, 'title', '') or chat.type}» статус {status}")
+    log.info("бот в чате %s (%s) статус %s", chat.id, chat.type, status)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     state: BotState = context.application.bot_data["state"]
     if update.effective_chat:
@@ -3194,6 +3222,153 @@ async def _catchup_daily(app: Application) -> None:
         await post_fixtures(app)
 
 
+def _start_ts(g: Game) -> float:
+    """Время начала матча (UTC-таймстемп). Нет даты — пробуем время из строки."""
+    raw = str((g.ref or {}).get("date") or "")
+    if raw:
+        try:
+            return datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    m = re.match(r"(\d{1,2}):(\d{2})", str(g.clock or g.status_text or ""))
+    if m:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        return (now.replace(hour=int(m.group(1)), minute=int(m.group(2)),
+                            second=0, microsecond=0) - datetime.timedelta(hours=3)).timestamp()
+    return 0.0
+
+
+def _prematch_text(p: "prematch.Pick") -> str:
+    """Карточка предматчевой ставки: рынок, наша вероятность, запас."""
+    icon = {"hockey": "🏒", "basketball": "🏀"}.get(p.sport, "⚽")
+    msk = datetime.datetime.fromtimestamp(p.start_ts, datetime.timezone.utc) \
+        + datetime.timedelta(hours=3)
+    when = msk.strftime("%H:%M МСК") if p.start_ts > 0 else "сегодня"
+    stake = float(config.STAKE_RUB)
+    payout = stake * p.price
+    lines = [
+        f"{icon} *ПРЕМАТЧ · {p.league_ru}*",
+        "━━━━━━━━━━━━━━━",
+        f"📍 {p.home} — {p.away}",
+        f"⏰ начало {when}",
+        "",
+        f"🎯 *БЕРЁМ: {p.bet_text}*",
+        f"💰 кф {p.price:.2f} · наша {p.p * 100:.0f}% · "
+        f"{stake:,.0f} ₽ → {payout:,.0f} ₽".replace(",", " "),
+        f"📊 рынок даёт {p.p_market * 100:.0f}% · запас {p.edge * 100:+.0f}%".replace("-", "−"),
+        f"🧮 {p.why}",
+        "",
+        "_модель проверяется: считаем по таблицам, сверяем с рынком_",
+        "18+ Играй ответственно.",
+    ]
+    return "\n".join(lines)
+
+
+async def _publish_prematch(app: Application, text: str) -> list[tuple[int, int, str, bool]]:
+    """Прематч идёт в отдельный канал + владельцу в личку.
+
+    Возвращает список отправленных постов, чтобы потом дописать в них итог.
+    """
+    entries: list[tuple[int, int, str, bool]] = []
+    channel = (getattr(config, "PREMARKET_CHANNEL", "") or "").strip()
+    if channel:
+        try:
+            msg = await app.bot.send_message(channel, _cut(text), parse_mode="Markdown")
+            entries.append((int(msg.chat_id), int(msg.message_id), _cut(text), False))
+        except TelegramError as e:
+            _note(f"прематч: ОШИБКА канала {e}")
+    owner = config.OWNER_CHAT_ID
+    if owner:
+        try:
+            msg = await app.bot.send_message(owner, _cut(text), parse_mode="Markdown")
+            entries.append((int(msg.chat_id), int(msg.message_id), _cut(text), False))
+        except TelegramError as e:
+            log.warning("прематч в личку: %s", e)
+    return entries
+
+
+async def prematch_scan(app: Application) -> None:
+    """Раз в ~20 минут: смотрим предстоящие матчи и ищем запас против рынка."""
+    if not getattr(config, "PREMARKET_ENABLED", False):
+        return
+    state: BotState = app.bot_data["state"]
+    session: Optional[aiohttp.ClientSession] = app.bot_data.get("http")
+    if session is None or not state.last_games:
+        return
+    today_key = f"pm:{settler.day_key()}"
+    if int(state.sent.get(today_key) or 0) >= int(config.PREMARKET_MAX_PER_DAY):
+        return
+    now = time.time()
+    horizon = float(config.PREMARKET_LOOKAHEAD_H) * 3600
+    sports = tuple(getattr(config, "PREMARKET_SPORTS", ()))
+    found: list["prematch.Pick"] = []
+    for g in state.last_games:
+        if g.state != "pre" or g.sport not in sports:
+            continue
+        start = _start_ts(g)
+        if not (0 < start - now < horizon):
+            continue
+        if g.sport == "hockey":
+            if g.source == "khl":
+                h_stats = state.khl_table.get(str(g.ref.get("home_cid") or ""))
+                a_stats = state.khl_table.get(str(g.ref.get("away_cid") or ""))
+                avg = prematch.HOCKEY_TOTAL.get("КХЛ", 5.35)
+            else:
+                h_stats = STANDINGS.hockey(str(g.ref.get("home_id") or ""))
+                a_stats = STANDINGS.hockey(str(g.ref.get("away_id") or ""))
+                avg = prematch.HOCKEY_TOTAL.get("NHL", 6.15)
+        elif g.sport == "basketball":
+            lg = str(g.ref.get("league_key") or "")
+            h_stats = STANDINGS.basketball(lg, str(g.ref.get("home_id") or ""))
+            a_stats = STANDINGS.basketball(lg, str(g.ref.get("away_id") or ""))
+            avg = float(g.ref.get("avg_total") or 220.0)
+        else:
+            lg = str(g.ref.get("league_key") or "")
+            h_stats = STANDINGS.soccer(lg, str(g.ref.get("home_id") or ""))
+            a_stats = STANDINGS.soccer(lg, str(g.ref.get("away_id") or ""))
+            avg = float(g.ref.get("avg_total") or 2.7)
+        try:
+            picks = await prematch.evaluate(session, g, g.sport, g.league_ru, g.home, g.away,
+                                            start, g.id, avg, h_stats, a_stats)
+        except Exception as e:
+            log.warning("прематч %s: %s", g.id, e)
+            continue
+        for pk in picks:
+            if pk.key in state.sent:
+                continue
+            found.append(pk)
+    found.sort(key=lambda x: -x.edge)
+    sent_now = 0
+    seen_games: set[str] = set()
+    for pk in found:
+        if int(state.sent.get(today_key) or 0) + sent_now >= int(config.PREMARKET_MAX_PER_DAY):
+            break
+        if pk.game_id in seen_games:      # одна ставка на матч
+            continue
+        text = _prematch_text(pk)
+        entries = await _publish_prematch(app, text)
+        if not entries:
+            continue
+        market_map = {"total_over": "total_over", "total_under": "total_under",
+                      "win_home": "home_more", "win_away": "away_more"}
+        meta = {"sport": pk.sport, "game_id": pk.game_id, "period": 0,
+                "period_label": "матча", "market": market_map.get(pk.market, pk.market),
+                "line": pk.line, "bet_text": pk.bet_text, "p": pk.p,
+                "stake": float(config.STAKE_RUB), "home": pk.home, "away": pk.away,
+                "league_ru": pk.league_ru, "grade": "B" if pk.edge >= 0.06 else "C",
+                "pre": True, "market_price": pk.price, "market_edge": pk.edge,
+                "prematch": True}
+        state.add_card(pk.key, meta, entries)
+        state.mark(pk.key)
+        seen_games.add(pk.game_id)
+        sent_now += 1
+        state.sent[today_key] = int(state.sent.get(today_key) or 0) + 1
+        _note(f"прематч · {pk.league_ru} · {pk.home} — {pk.away} · {pk.bet_text} · "
+              f"кф {pk.price:.2f} · запас {pk.edge * 100:+.0f}%")
+    if sent_now:
+        _save_json(config.DATA_DIR / "sent.json", state.sent)
+
+
 def _extra_fixtures(state: BotState) -> list[dict]:
     """КХЛ и Евролига в формате расписания: ESPN их не отдаёт, берём из скана."""
     utc = datetime.timezone.utc
@@ -3313,6 +3488,16 @@ async def _post_init(app: Application) -> None:
         )
         log.info("сводка дня: %02d:%02d %s", config.SUMMARY_HOUR, config.SUMMARY_MINUTE, config.SUMMARY_TZ)
         _note("post_init: планировщик ok")
+        if getattr(config, "PREMARKET_ENABLED", False):
+            app.job_queue.run_repeating(
+                lambda ctx: prematch_scan(ctx.application),
+                interval=int(config.PREMARKET_INTERVAL),
+                first=150,
+                name="prematch",
+            )
+            log.info("прематч: каждые %s с, канал %s", config.PREMARKET_INTERVAL,
+                     config.PREMARKET_CHANNEL or "не задан (только личка)")
+            _note(f"прематч: включён, канал {config.PREMARKET_CHANNEL or 'не задан'}")
         app.create_task(_catchup_daily(app))
     except Exception as e:
         log.warning("не удалось поставить сводку дня: %s", e)
@@ -3367,6 +3552,11 @@ def main() -> None:
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("games", cmd_games))
     app.add_handler(CommandHandler("today", cmd_today))
+    try:
+        from telegram.ext import ChatMemberHandler
+        app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    except Exception as e:
+        log.warning("обработчик добавления в чат: %s", e)
     app.add_handler(CommandHandler("predict", cmd_predict))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("channel", cmd_channel))

@@ -153,6 +153,70 @@ def _participants(m: dict) -> tuple[str, str]:
     return home, away
 
 
+async def _find_matchup(session: aiohttp.ClientSession, sport: str, league_ru: str,
+                        home: str, away: str) -> Optional[dict]:
+    """Матч у Pinnacle по нашим названиям команд (или None)."""
+    hints = [h for h in LEAGUE_HINTS.get(league_ru, []) if h]
+    if not hints or sport not in SPORT_IDS:
+        return None
+    try:
+        leagues = await _leagues(session, sport)
+    except Exception:
+        return None
+    league_id = None
+    for lg in leagues:
+        name = str(lg.get("name") or "")
+        if any(h.lower() in name.lower() for h in hints):
+            league_id = lg.get("id")
+            break
+    if not league_id:
+        return None
+    try:
+        matchups = await _matchups(session, league_id)
+    except Exception:
+        return None
+    found: list[dict] = []
+    for m in matchups:
+        # берём только сам матч: у Pinnacle рядом висят «производные» рынки
+        # (точный счёт, угловые и т.п.) — у них в имени команды цифры и запятая
+        if str(m.get("type")) != "matchup":
+            continue
+        parts = m.get("participants") or []
+        if len(parts) != 2:
+            continue
+        names = [str(p.get("name") or "") for p in parts]
+        if any(re.search(r"\d+\s*,", n) for n in names):
+            continue
+        h, a = _participants(m)
+        if not h or not a:
+            continue
+        if ((_team_match(home, h) and _team_match(away, a)) or
+                (_team_match(home, a) and _team_match(away, h))):
+            found.append(m)
+    if not found:
+        return None
+    # у части матчей (КХЛ) есть обёртка-родитель: предпочитаем «верхний» матч
+    found.sort(key=lambda m: 1 if m.get("parent") else 0)
+    return found[0]
+
+
+async def match_markets(session: aiohttp.ClientSession, sport: str, league_ru: str,
+                        home: str, away: str, period: int = 0) -> list[dict]:
+    """Все предматчевые рынки матча (по умолчанию — весь матч, period=0)."""
+    if not config.MARKET_ODDS_ENABLED:
+        return []
+    target = await _find_matchup(session, sport, league_ru, home, away)
+    if not target:
+        return []
+    try:
+        markets = await _markets(session, target["id"])
+    except Exception:
+        return []
+    mid = str(target["id"])
+    return [m for m in markets
+            if m.get("period") == period and str(m.get("matchupId")) == mid]
+
+
 async def find_price(session: aiohttp.ClientSession, sport: str, league_ru: str,
                      home: str, away: str, period: Optional[int],
                      kind: str, line: Optional[float], side: str) -> Optional[dict]:
@@ -195,6 +259,8 @@ async def find_price(session: aiohttp.ClientSession, sport: str, league_ru: str,
         return None
 
     pnum = 0 if period in (None, 0) else int(period)
+    mid = str(target["id"])
+    markets = [m for m in markets if str(m.get("matchupId")) == mid]
     for mk in markets:
         if mk.get("period") != pnum:
             continue

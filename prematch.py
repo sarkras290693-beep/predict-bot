@@ -1,0 +1,325 @@
+"""Предматчевые прогнозы (до старта матча) — отдельно от лайва.
+
+Как считаем:
+1. Берём матчи, которые ещё не начались (футбол, хоккей, баскетбол).
+2. Своя модель: атака/защита из таблиц (ESPN) или таблицы КХЛ.
+   Футбол и хоккей — пуассон, баскетбол — нормальное приближение.
+3. Тянем реальные предматчевые цены из Pinnacle (гостевой API, без ключей).
+4. Убираем маржу конторы (девиг) и смешиваем нашу вероятность с рыночной:
+   на предматче рынок сильнее модели, поэтому модель — только поправка.
+5. Публикуем, если итоговая вероятность выше рыночной на ощутимую величину —
+   иначе «запас» был бы фантазией.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Optional
+
+import config
+import sources_odds
+
+HOCKEY_TOTAL = {"КХЛ": 5.35, "NHL": 6.15}
+DEFAULT_TOTAL = {"soccer": 2.7, "hockey": 5.6, "basketball": 220.0}
+
+
+@dataclass
+class Pick:
+    sport: str
+    league_ru: str
+    home: str
+    away: str
+    start_ts: float
+    market: str                 # total_over / total_under / win_home / win_away
+    line: Optional[float]
+    p: float                    # итоговая вероятность (модель + рынок)
+    p_model: float
+    p_market: float
+    price: float
+    edge: float
+    bet_text: str
+    why: str
+    game_id: str = ""
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def key(self) -> str:
+        line = f"{self.line:g}" if self.line is not None else "-"
+        return f"pm:{self.game_id}:{self.market}:{line}"
+
+
+# ---------------------------------------------------------------------------
+# вероятности
+# ---------------------------------------------------------------------------
+
+def _pois(k: int, lam: float) -> float:
+    if lam <= 0:
+        return 1.0 if k == 0 else 0.0
+    try:
+        return math.exp(-lam) * lam ** k / math.factorial(k)
+    except (OverflowError, ValueError):
+        return 0.0
+
+
+def _p_over(mean: float, line: float) -> float:
+    if line < 0:
+        return 1.0
+    upto = int(math.floor(line))
+    return max(0.0, min(1.0, 1.0 - sum(_pois(k, mean) for k in range(upto + 1))))
+
+
+def _p_over_normal(mean: float, sd: float, line: float) -> float:
+    if sd <= 0:
+        return 1.0 if mean > line else 0.0
+    z = (line - mean) / sd
+    return 0.5 * (1.0 - math.erf(z / math.sqrt(2.0)))
+
+
+def _strength(gf: float, ga: float, gp: int, base: float) -> tuple[float, float]:
+    if gp <= 0 or base <= 0:
+        return 1.0, 1.0
+    att = (gf / gp) / base
+    dfn = (ga / gp) / base
+    w = min(1.0, gp / 12.0) * 0.75      # мало матчей — не верим крайностям
+    return 1.0 + (att - 1.0) * w, 1.0 + (dfn - 1.0) * w
+
+
+def expected_goals(avg_total: float, home, away,
+                   home_boost: float = 1.05) -> tuple[float, float]:
+    half = avg_total / 2.0
+    att_h, _ = _strength(home[0], home[1], home[2], half) if home else (1.0, 1.0)
+    _, def_h = _strength(home[0], home[1], home[2], half) if home else (1.0, 1.0)
+    att_a, _ = _strength(away[0], away[1], away[2], half) if away else (1.0, 1.0)
+    _, def_a = _strength(away[0], away[1], away[2], half) if away else (1.0, 1.0)
+    exp_h = max(0.15, half * att_h * def_a) * home_boost
+    exp_a = max(0.15, half * att_a * def_h) / home_boost
+    return exp_h, exp_a
+
+
+def _p_1x2(exp_h: float, exp_a: float) -> tuple[float, float, float]:
+    ph = pa = pd = 0.0
+    for h in range(0, 9):
+        for a in range(0, 9):
+            pr = _pois(h, exp_h) * _pois(a, exp_a)
+            if h > a:
+                ph += pr
+            elif a > h:
+                pa += pr
+            else:
+                pd += pr
+    s = ph + pa + pd
+    return (ph / s, pd / s, pa / s) if s else (0.33, 0.34, 0.33)
+
+
+def devig(prices: list[float]) -> list[float]:
+    """Убираем маржу: 1/кф нормируем на сумму."""
+    inv = [1.0 / p for p in prices if p > 1.0]
+    s = sum(inv)
+    return [x / s for x in inv] if s else []
+
+
+# ---------------------------------------------------------------------------
+# рынки
+# ---------------------------------------------------------------------------
+
+async def market_groups(session, sport: str, league_ru: str,
+                        home: str, away: str) -> list[dict]:
+    """Предматчевые рынки матча, сгруппированные по линии."""
+    markets = await sources_odds.match_markets(session, sport, league_ru, home, away)
+    totals: dict[float, dict] = {}
+    ml: dict = {}
+    for m in markets:
+        typ = m.get("type")
+        prices = m.get("prices") or []
+        if typ == "moneyline":
+            for pr in prices:
+                side = pr.get("designation")
+                dec = sources_odds.american_to_decimal(pr.get("price"))
+                if dec and side in ("home", "away", "draw"):
+                    ml[side] = dec
+        elif typ == "total":
+            line = next((p.get("points") for p in prices if p.get("points") is not None), None)
+            if line is None:
+                continue
+            line = float(line)
+            # ¼ и ¾ линии (2.25, 2.75) дают половину выигрыша — такие не берём
+            if abs(line * 2 - round(line * 2)) > 1e-6:
+                continue
+            row = totals.setdefault(line, {})
+            for pr in prices:
+                side = pr.get("designation")
+                dec = sources_odds.american_to_decimal(pr.get("price"))
+                if dec and side in ("over", "under"):
+                    row[side] = dec
+    out: list[dict] = []
+    for line, row in sorted(totals.items()):
+        if "over" in row and "under" in row:
+            out.append({"kind": "total", "line": line, **row})
+    if ml.get("home") and ml.get("away"):
+        out.append({"kind": "ml", **ml})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# отбор
+# ---------------------------------------------------------------------------
+
+def _clamp_near(x: float, ref: float, cap: float) -> float:
+    """Держим модельную вероятность рядом с рыночной: сильные расхождения — это
+    не «запас», а ошибка модели."""
+    return max(ref - cap, min(ref + cap, x))
+
+
+async def evaluate(session, game, sport: str, league_ru: str, home: str, away: str,
+                   start_ts: float, game_id: str, avg_total: float,
+                   home_stats, away_stats) -> list[Pick]:
+    """Ставки по матчу: наша вероятность, рынок, запас.
+
+    Рынок Pinnacle берём не только как цену, но и как поверку модели: если модель
+    расходится с рынком сильнее разумного, подтягиваем её к рынку, иначе получаем
+    фантастические «запасы» на ровном месте.
+    """
+    picks: list[Pick] = []
+    if not home_stats or not away_stats:
+        return picks                 # нет данных по командам — модель была бы монеткой
+    groups = await market_groups(session, sport, league_ru, home, away)
+    if not groups:
+        return picks
+
+    blend = float(getattr(config, "PREMARKET_BLEND", 0.35))
+    min_edge = float(config.PREMARKET_MIN_EDGE)
+    min_gap = float(getattr(config, "PREMARKET_MIN_GAP", 0.02))
+    mean_cap = {"soccer": 0.45, "hockey": 0.35, "basketball": 4.0}.get(sport, 0.45)
+    prob_cap = {"soccer": 0.12, "hockey": 0.12, "basketball": 0.10}.get(sport, 0.12)
+
+    # --- модель -----------------------------------------------------------
+    if sport == "basketball":
+        exp_h, exp_a = expected_goals(avg_total, home_stats, away_stats, 1.0)
+    else:
+        exp_h, exp_a = expected_goals(avg_total, home_stats, away_stats)
+    mean = exp_h + exp_a
+
+    def over_at(mu: float, line: float) -> float:
+        if sport == "basketball":
+            return _p_over_normal(mu, max(6.0, 0.085 * mu), line)
+        return _p_over(mu, line)
+
+    # --- что рынок думает о результативности ------------------------------
+    obs = []
+    for g in groups:
+        if g["kind"] != "total":
+            continue
+        pr = devig([g["over"], g["under"]])
+        if len(pr) == 2:
+            obs.append((g["line"], pr[0]))
+    mkt_mean = None
+    if obs:
+        best = None
+        mu = max(0.2, 0.30 * avg_total)
+        step = max(0.01, avg_total / 400.0)
+        while mu < 2.4 * avg_total:
+            err = sum((over_at(mu, ln) - po) ** 2 for ln, po in obs)
+            if best is None or err < best[1]:
+                best = (mu, err)
+            mu += step
+        if best:
+            mkt_mean = best[0]
+    if mkt_mean and mean > 0 and abs(mean - mkt_mean) > mean_cap:
+        target = mkt_mean + math.copysign(mean_cap, mean - mkt_mean)
+        k = target / mean
+        exp_h, exp_a = exp_h * k, exp_a * k
+        mean = exp_h + exp_a
+
+    sd = max(6.0, 0.085 * mean) if sport == "basketball" else 0.0
+
+    def p_over(line: float) -> float:
+        return _p_over_normal(mean, sd, line) if sport == "basketball" else _p_over(mean, line)
+
+    if sport == "basketball":
+        ph, pd, pa = exp_h / mean, 0.0, exp_a / mean
+    else:
+        ph, pd, pa = _p_1x2(exp_h, exp_a)
+
+    # --- исход: тоже не отрываемся от рынка -------------------------------
+    ml = [g for g in groups if g["kind"] == "ml"]
+    if ml:
+        g0 = ml[0]
+        if g0.get("draw"):
+            pr = devig([g0["home"], g0["draw"], g0["away"]])
+            if len(pr) == 3:
+                mh, md, ma = pr
+                ph = _clamp_near(ph, mh, prob_cap)
+                pd = _clamp_near(pd, md, prob_cap)
+                pa = _clamp_near(pa, ma, prob_cap)
+                t = ph + pd + pa
+                ph, pd, pa = ph / t, pd / t, pa / t
+        else:
+            pr = devig([g0["home"], g0["away"]])
+            if len(pr) == 2:
+                mh, ma = pr
+                t = ph + pa or 1.0
+                ph = _clamp_near(ph / t, mh, prob_cap)
+                pa = _clamp_near(pa / t, ma, prob_cap)
+                t = ph + pa
+                ph, pa, pd = ph / t, pa / t, 0.0
+
+    def _add(kind: str, line: Optional[float], price: float,
+             p_model: float, p_market: float) -> None:
+        p_use = blend * p_model + (1.0 - blend) * p_market
+        if p_use - p_market < min_gap:
+            return
+        edge = p_use * price - 1.0
+        max_edge = float(getattr(config, "PREMARKET_MAX_EDGE", 0.15))
+        if edge < min_edge or edge > max_edge:
+            return
+        picks.append(Pick(
+            sport=sport, league_ru=league_ru, home=home, away=away, start_ts=start_ts,
+            market=kind, line=line, p=p_use, p_model=p_model, p_market=p_market,
+            price=price, edge=edge, bet_text=_bet_text(sport, kind, line),
+            why=_why_text(sport, exp_h, exp_a, mean), game_id=game_id))
+
+    for g in groups:
+        if g["kind"] == "total":
+            probs = devig([g["over"], g["under"]])
+            if len(probs) != 2:
+                continue
+            pm_over = p_over(g["line"])
+            _add("total_over", g["line"], g["over"], pm_over, probs[0])
+            _add("total_under", g["line"], g["under"], 1.0 - pm_over, probs[1])
+        else:
+            keys = ["home", "away"] + (["draw"] if g.get("draw") else [])
+            probs = devig([g[k] for k in keys])
+            if len(probs) != len(keys):
+                continue
+            if g.get("draw"):
+                # три исхода: ничья на рынке — отдельная ставка, в победы её не подмешиваем
+                pm_home, pm_away = ph, pa
+            else:
+                t = ph + pa or 1.0
+                pm_home, pm_away = ph / t, pa / t
+            _add("win_home", None, g["home"], pm_home, probs[0])
+            _add("win_away", None, g["away"], pm_away, probs[1])
+
+    picks.sort(key=lambda x: -x.edge)
+    return picks
+
+
+def _fmt_line(x: float) -> str:
+    return f"{x:g}"
+
+
+def _bet_text(sport: str, kind: str, line: Optional[float]) -> str:
+    unit = {"soccer": "голов", "hockey": "шайб", "basketball": "очков"}.get(sport, "")
+    if kind == "total_over":
+        return f"ТБ {_fmt_line(float(line))} {unit} за матч"
+    if kind == "total_under":
+        return f"ТМ {_fmt_line(float(line))} {unit} за матч"
+    if kind == "win_home":
+        return "победа хозяев"
+    return "победа гостей"
+
+
+def _why_text(sport: str, exp_h: float, exp_a: float, mean: float) -> str:
+    unit = {"soccer": "гола", "hockey": "шайбы", "basketball": "очка"}.get(sport, "")
+    return (f"ждём {mean:.1f} {unit} за матч "
+            f"({exp_h:.1f} у хозяев против {exp_a:.1f} у гостей)")
