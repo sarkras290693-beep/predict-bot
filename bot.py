@@ -2206,44 +2206,70 @@ def _sport_quality(state: "BotState") -> dict[str, tuple[int, float]]:
             for sp, (n, st, ret) in agg.items()}
 
 
-def _auto_calib(state: BotState) -> dict[str, float]:
-    """Насколько модель завышает вероятность — по факту, с байесовским сглаживанием.
+def _brier(rows: list[dict], k: float = 1.0) -> float:
+    """Brier на карточках при множителе k: чем меньше, тем честнее вероятности."""
+    if not rows:
+        return 0.0
+    s = 0.0
+    for r in rows:
+        p = min(0.97, max(0.03, float(r.get("p") or 0.0) * k))
+        s += (p - (1.0 if r.get("won") else 0.0)) ** 2
+    return s / len(rows)
 
-    Считаем только карточки после апгрейда. Если по виду заявляли p, а заходит
-    сильно реже, множитель уверенности уходит ниже 1 — и все будущие вероятности
-    этого вида автоматически сжимаются. Маленькая выборка почти не влияет:
-    к ней подмешиваются AUTO_CALIB_PRIOR «нейтральных» карточек.
+
+def _auto_calib(state: BotState) -> dict[str, float]:
+    """Поправка уверенности по видам — с проверкой, что она работает.
+
+    Множитель подгоняется на первых 70% карточек вида и проверяется на последних
+    30%: применяем только если на проверке Brier улучшился. Иначе k = 1.0:
+    на большом потоке видно, что «красивая» поправка часто не переносится,
+    и тогда лучше не трогать модель.
     """
     q = _qepoch(state)
-    claim: dict[str, list[float]] = {}
+    rows: dict[str, list[dict]] = {}
     for r in state.stats.get("results") or []:
         if float(r.get("ts") or 0.0) < q:
             continue
-        p = float(r.get("p") or 0.0)
-        if p <= 0.0:
+        if not (0.02 < float(r.get("p") or 0.0) < 1.0):
             continue
-        a = claim.setdefault(r.get("sport") or "?", [0.0, 0.0])
-        a[0] += 1.0
-        a[1] += 1.0 if r.get("won") else 0.0
-    out: dict[str, float] = {}
+        rows.setdefault(r.get("sport") or "?", []).append(r)
     lo, hi = config.AUTO_CALIB_CLIP
     prior = float(config.AUTO_CALIB_PRIOR)
-    for sport, (n, won) in claim.items():
+    out: dict[str, float] = {}
+    for sport, rs in rows.items():
+        n = len(rs)
         if n < config.AUTO_CALIB_MIN:
             continue
-        fact = won / n
-        # сколько «должны были» заходить: средняя заявленная вероятность вида
-        ps = [float(r.get("p") or 0.0) for r in (state.stats.get("results") or [])
-              if float(r.get("ts") or 0.0) >= q and (r.get("sport") or "?") == sport]
-        avg_p = sum(ps) / len(ps) if ps else 0.55
-        if avg_p <= 0.5:
+        rs = sorted(rs, key=lambda r: float(r.get("ts") or 0.0))
+        cut = max(1, int(n * 0.7))
+        train, test = rs[:cut], rs[cut:]
+        claim = sum(float(r.get("p") or 0.0) for r in train) / len(train)
+        fact = sum(1 for r in train if r.get("won")) / len(train)
+        if claim <= 0.5:
             continue
-        k_raw = (fact - 0.5) / (avg_p - 0.5)
-        k = (n * k_raw + prior * 1.0) / (n + prior)      # сглаживание к 1.0
-        out[sport] = max(lo, min(hi, k))
-        if abs(k - 1.0) >= 0.03:
-            log.info("авто-калибровка %s: заявляли %.0f%% → заходит %.0f%% (n=%d) → множитель %.2f",
-                     sport, avg_p * 100, fact * 100, int(n), k)
+        k_raw = (fact - 0.5) / (claim - 0.5)
+        k = (len(train) * k_raw + prior * 1.0) / (len(train) + prior)
+        k = max(lo, min(hi, k))
+        if abs(k - 1.0) < 0.03:
+            continue
+        if len(test) < 25:
+            log.info("калибровка %s: мало карточек для проверки (%d) — не применяем",
+                     sport, len(test))
+            _note(f"калибровка {sport}: мало данных для проверки ({len(test)}) — без поправки")
+            continue
+        if len(test) >= 25:
+            b_now, b_new = _brier(test, 1.0), _brier(test, k)
+            if b_new >= b_now - 1e-5:          # на проверке не лучше — не трогаем
+                log.info("калибровка %s: k=%.2f НЕ применяем (Brier %.4f → %.4f на проверке)",
+                         sport, k, b_now, b_new)
+                _note(f"калибровка {sport}: k={k:.2f} отклонена "
+                      f"(Brier {b_now:.4f} → {b_new:.4f})")
+                continue
+            log.info("калибровка %s: заявляли %.0f%% → заходит %.0f%% → k=%.2f "
+                     "(Brier %.4f → %.4f)", sport, claim * 100, fact * 100, k, b_now, b_new)
+            _note(f"калибровка {sport}: k={k:.2f} применена "
+                  f"(Brier {b_now:.4f} → {b_new:.4f})")
+        out[sport] = k
     return out
 
 
@@ -2321,6 +2347,8 @@ def _channel_allowed(state: "BotState", meta: Optional[dict]) -> bool:
     сотни постов за ночь. Канал получает не больше CHANNEL_MAX_PER_HOUR,
     причём слабые (C) — только если час ещё пустой.
     """
+    if not getattr(config, "CHANNEL_LIMITS", False):
+        return True                  # лимиты выключены: публикуем всё
     grade = (meta or {}).get("grade") or "C"
     hour = _published_last_hour(state)
     day = _published_today(state)
