@@ -1,6 +1,8 @@
 """Общая модель матча и парсеры ESPN."""
 from __future__ import annotations
 
+import asyncio
+import datetime
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -145,9 +147,36 @@ def parse_nhl_event(event: dict) -> Game:
     )
 
 
+# ---------------------------------------------------------------------------
+# Афиша США: ESPN по умолчанию отдаёт свой «сегодняшний» день, и он отстаёт.
+# Из-за этого в 11 утра по МСК в выдаче лежали только ночные матчи, которые уже
+# закончились, а матчи следующей ночи не появлялись вовсе → прематч по NBA/NHL
+# их просто не видел. Поэтому спрашиваем ещё и явные даты (сегодня и завтра по
+# времени восточного побережья США) и склеиваем ответы без повторов.
+def et_date_keys(days_ahead: int = 1) -> tuple[str, ...]:
+    now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=5)
+    return tuple((now + datetime.timedelta(days=i)).strftime("%Y%m%d")
+                 for i in range(days_ahead + 1))
+
+
+def merge_games(*lists: list["Game"]) -> list["Game"]:
+    """Склейка нескольких выдач: один матч — одна запись (по id, свежая версия)."""
+    out: dict[str, "Game"] = {}
+    for games in lists:
+        for g in games or []:
+            out[str(g.id)] = g
+    return list(out.values())
+
 async def fetch_nhl_games(session: aiohttp.ClientSession) -> list[Game]:
-    data = await fetch_json(session, config.ESPN_HOCKEY_SCOREBOARD)
-    return [parse_nhl_event(e) for e in data.get("events", [])]
+    urls = [config.ESPN_HOCKEY_SCOREBOARD]
+    urls += [f"{config.ESPN_HOCKEY_SCOREBOARD}?dates={d}" for d in et_date_keys()]
+    got = await asyncio.gather(*[fetch_json(session, u) for u in urls],
+                               return_exceptions=True)
+    parts: list[list[Game]] = []
+    for data in got:
+        if isinstance(data, dict):
+            parts.append([parse_nhl_event(e) for e in data.get("events", [])])
+    return merge_games(*parts)
 
 
 async def fetch_nhl_summary(session: aiohttp.ClientSession, event_id: str) -> dict:
@@ -409,9 +438,16 @@ def parse_basketball_event(event: dict, league_key: str, league_ru: str, meta: d
 
 
 async def fetch_basketball_games(session: aiohttp.ClientSession, league_key: str, league_ru: str, meta: dict) -> list[Game]:
-    url = config.ESPN_BASKETBALL_SCOREBOARD.format(lg=league_key)
-    data = await fetch_json(session, url)
-    return [parse_basketball_event(e, league_key, league_ru, meta) for e in data.get("events", [])]
+    base = config.ESPN_BASKETBALL_SCOREBOARD.format(lg=league_key)
+    urls = [base] + [f"{base}?dates={d}" for d in et_date_keys()]
+    got = await asyncio.gather(*[fetch_json(session, u) for u in urls],
+                               return_exceptions=True)
+    parts: list[list[Game]] = []
+    for data in got:
+        if isinstance(data, dict):
+            parts.append([parse_basketball_event(e, league_key, league_ru, meta)
+                          for e in data.get("events", [])])
+    return merge_games(*parts)
 
 
 async def fetch_basketball_summary(session: aiohttp.ClientSession, league_key: str, event_id: str) -> dict:
