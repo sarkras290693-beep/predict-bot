@@ -547,6 +547,33 @@ def _sig(meta: dict) -> str:
     return f"{home}|{away}|p{meta.get('period')}|{meta.get('market')}|{meta.get('line')}"
 
 
+def _seg_key_of(game_id, period) -> str:
+    return f"seg:{game_id}:{period}"
+
+
+def _segment_closed(state: "BotState", game_id, period) -> bool:
+    """На этот отрезок ставка уже вышла — второй не будет (правило владельца)."""
+    if not getattr(config, "ONE_BET_PER_PERIOD", True):
+        return False
+    if not game_id:
+        return False
+    return _seg_key_of(game_id, period) in state.sent
+
+
+def _segment_mark(state: "BotState", game_id, period) -> None:
+    """Закрыть отрезок: любая следующая ставка по нему не пройдёт."""
+    if not getattr(config, "ONE_BET_PER_PERIOD", True):
+        return
+    if not game_id:
+        return
+    state.mark(_seg_key_of(game_id, period))
+
+
+def _segment_mark_meta(state: "BotState", meta: Optional[dict]) -> None:
+    meta = meta or {}
+    _segment_mark(state, meta.get("game_id"), meta.get("period"))
+
+
 def _card_key(meta: dict) -> str:
     return (f"{meta.get('game_id')}:p{meta.get('period')}:"
             f"{meta.get('market')}:{meta.get('line')}")
@@ -886,6 +913,8 @@ async def _maybe_corners(app: Application, g: Game) -> None:
     corners_key = f"{g.id}:corners"
     if corners_key in state.sent:
         return                       # по этому матчу угловые уже давали (метка переживает перезапуск)
+    if _segment_closed(state, g.id, g.period):
+        return                       # на этот тайм ставка уже есть — не добавляем вторую
     ctx = await _match_ctx(app, g)
     minute = 0.0
     try:
@@ -912,6 +941,7 @@ async def _maybe_corners(app: Application, g: Game) -> None:
     if MIN_GRADE in ("A", "B") and not _gate(app, corners_key, meta, "угловых"):
         return
     state.mark(corners_key)
+    _segment_mark(state, g.id, g.period)
     await broadcast(app, text, meta)
     _bump_published(state)
 
@@ -3313,6 +3343,12 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
     появляются данные (удары, броски, перевес), карточка выйдет на следующем скане.
     """
     state: BotState = app.bot_data["state"]
+    # Единая точка: если на этот отрезок ставка уже вышла — вторую не даём.
+    # Проверка стоит здесь, а не только в обработчиках, чтобы никакой путь
+    # публикации не мог поменять ставку внутри четверти/периода/тайма/сета.
+    if _segment_closed(state, (meta or {}).get("game_id"), (meta or {}).get("period")):
+        _log_skip(key, f"на этот отрезок ставка уже вышла — ставку не меняем · {key}")
+        return False
     price = await _apply_market(app, meta)
     edge = (meta or {}).get("market_edge")
     if price and price < float(config.MIN_ODDS) - 1e-9:
@@ -3331,6 +3367,7 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
     if MIN_GRADE in ("A", "B") and not _gate(app, key, meta, what):
         return False
     state.mark(key)
+    _segment_mark_meta(state, meta)   # отрезок закрыт: второй ставки на него не будет
     refs = await broadcast(app, text, meta)
     _need_sync()                    # сохраняем метку сразу, а не через 3 минуты
     mk = ""
@@ -3364,6 +3401,8 @@ async def handle_hockey(app: Application, g: Game) -> None:
         return  # период закончился / перерыв — карточку не публикуем, ждём следующий
     if "перерыв" in (g.status_text or "").lower():
         return  # КХЛ: перерыв между периодами
+    if _segment_closed(state, g.id, period):
+        return  # на этот период ставка уже вышла — держим её до конца отрезка
 
     # 1) вход в период -> прогноз на этот период
     if f"{g.id}:p{period}" not in state.sent:
@@ -3414,6 +3453,8 @@ async def handle_basketball(app: Application, g: Game) -> None:
 
     if rem is not None and rem <= 0:
         return  # период закончился / перерыв — ждём следующую четверть
+    if _segment_closed(state, g.id, period):
+        return  # на эту четверть ставка уже вышла — не меняем её до конца отрезка
 
     async def _try(key: str, update: bool) -> bool:
         f = _basketball_forecast(app, g, period, elapsed)
@@ -3491,6 +3532,8 @@ async def handle_tennis(app: Application, m: sources_tennis.TennisMatch) -> None
     b = sum(1 for g1, g2 in done if g2 > g1)
     cur = sum(m.current_games)
 
+    if _segment_closed(state, m.id, m.set_no):
+        return  # на этот сет ставка уже вышла
     key = f"t:{m.id}:s{m.set_no}"
     if key not in state.sent:
         f = forecast_tennis_total(m.games_total, cur, a, b, m.best_of)
@@ -3560,6 +3603,8 @@ async def handle_soccer(app: Application, g: Game) -> None:
                 return
             half = 1 if int(digits) <= 45 else 2
 
+    if _segment_closed(state, g.id, half):
+        return  # на этот тайм ставка уже вышла — второй не даём
     entry_key = f"{g.id}:h{half}"
     elapsed = _soccer_elapsed(g, half)
 
