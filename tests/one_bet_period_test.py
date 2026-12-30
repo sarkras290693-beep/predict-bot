@@ -64,7 +64,7 @@ def make_app() -> types.SimpleNamespace:
 def card(period: int, market: str, line: float, side_bet: str) -> dict:
     return {"sport": "basketball", "game_id": "777", "period": period,
             "period_label": f"{period}-й четверти", "market": market, "line": line,
-            "bet_text": side_bet, "p": 0.61, "grade": "B", "stake": 1500,
+            "bet_text": side_bet, "p": 0.61, "grade": "A", "stake": 1500,
             "home": "A", "away": "B", "league_ru": "NBL Австралии"}
 
 
@@ -113,8 +113,11 @@ async def main() -> None:
        "при выключенном флаге публикуем как раньше")
     config.ONE_BET_PER_PERIOD = True
 
-    print("правило включено в конфиге")
-    ok(config.ONE_BET_PER_PERIOD is True, "ONE_BET_PER_PERIOD = True")
+    print("настройки на месте")
+    ok(config.ONE_BET_PER_PERIOD is True, "одна ставка на отрезок включена")
+    ok(config.LIVE_POLICY.get("basketball", {}).get("grades") == ("A",),
+       "по баскетболу публикуем только оценку A (поэтому в тесте A)")
+    ok("soccer" not in config.LIVE_POLICY, "футбол в лайве выключен — по факту минус")
 
 
 asyncio.run(main())

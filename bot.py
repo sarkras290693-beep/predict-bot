@@ -3145,6 +3145,24 @@ def _final_grade(meta: dict) -> str:
     return "B" if p >= config.GOOD_P_CARD else "C"
 
 
+_SPORT_RU = {"soccer": "футбол", "basketball": "баскетбол", "hockey": "хоккей",
+             "tennis": "теннис"}
+
+
+def _live_policy(sport: str, meta: Optional[dict]) -> Optional[dict]:
+    """Правила вида для ЛАЙВА: какие оценки и с какой вероятности публикуем.
+
+    None — вида нет в политике, значит в лайве он выключен (по факту минус).
+    Прематч живёт по своим правилам (там ищем расхождение с ценой, а не процент).
+    """
+    table = getattr(config, "LIVE_POLICY", None)
+    if table is None:
+        return {"grades": ("A", "B"), "min_p": 0.0}      # политика не задана — как раньше
+    if (meta or {}).get("prematch"):
+        return {"grades": ("A", "B", "C"), "min_p": 0.0}
+    return table.get(sport or "")
+
+
 def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
     """Общий фильтр публикации: оценка, автобан рынка, дневной лимит."""
     state: BotState = app.bot_data["state"]
@@ -3162,6 +3180,25 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
             card_word = "карточке" if q[0] % 10 == 1 and q[0] % 100 != 11 else "карточках"
             meta["review_note"] = (f"{ru} в проверке · ROI {roi}% "
                                    f"на {q[0]} {card_word} — берём осторожно")
+    # Политика по видам спорта: что реально зарабатывает по факту (см. LIVE_POLICY).
+    # 30.12 по 1869 итогам:
+    #   баскетбол A — 701 карточка, +4.3 п.п., ROI +6.8%;   баскетбол B — 537, −3.0 п.п., ROI −4.9%
+    #   хоккей     B — 186 карточек, +8.2 п.п., ROI +21.4% (тоталы периодов +15%, «ещё гол» +26%)
+    #   футбол       — A: ROI −13.8%, B: ROI −3.8%  (минус во всех полосах)
+    # Поэтому: баскетбол — только сильные (A), хоккей — как есть, футбол в лайве
+    # не публикуем. Качество вместо количества: остаётся ~30% карточек с ROI +14%.
+    policy = _live_policy(sport, meta)
+    if policy is not None:
+        allowed = tuple(policy.get("grades") or ("A", "B"))
+        if grade not in allowed:
+            _log_skip(key, f"{_SPORT_RU.get(sport, sport)}: оценка {grade} не проходит "
+                           f"(берём только {', '.join(allowed)}) · {key}")
+            return False
+        p_need = float(policy.get("min_p") or 0.0)
+        if p_need and float(meta.get("p") or 0.0) < p_need:
+            _log_skip(key, f"{_SPORT_RU.get(sport, sport)}: {float(meta.get('p') or 0) * 100:.0f}% "
+                           f"ниже порога вида {p_need * 100:.0f}% · {key}")
+            return False
     # Рынки, выключенные насовсем (см. SKIP_MARKETS в config.py).
     banned = getattr(config, "SKIP_MARKETS", set()) or set()
     if banned and (sport, str(meta.get("market") or "")) in banned:
