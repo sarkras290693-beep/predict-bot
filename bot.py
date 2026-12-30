@@ -1700,11 +1700,18 @@ def _short_bet(meta: dict) -> str:
         line = float(line) if line is not None else None
     except (TypeError, ValueError):
         line = None
+    # «ТБ 0.5 голов» и «гол в тайме» — одна и та же ставка (хотя бы один гол).
+    # Владелец заметил, что две карточки одного смысла подписаны по-разному,
+    # поэтому называем одинаково: пока в отрезке пусто, это «гол в тайме/периоде».
+    if m == "total_over" and line is not None and line <= 0.5:
+        return {"hockey": "гол в периоде", "soccer": "гол в тайме",
+                "corners": "гол в отрезке"}.get(sport, "гол в отрезке")
     if m in ("total_over", "total_under") and line:
         side = "ТБ" if m == "total_over" else "ТМ"
         return f"{side} {line:g} {forms[2]}".strip()
     if m == "goal_in_period":
-        return {"hockey": "гол в периоде", "soccer": "гол в тайме"}.get(sport, "гол в отрезке")
+        what = {"hockey": "в периоде", "soccer": "в тайме"}.get(sport, "в отрезке")
+        return f"ещё гол {what}" if (line or 0) > 0 else f"гол {what}"
     if m == "btts":
         return "забьёт каждая"
     return _short_bet_text(meta.get("bet_text") or "ставка")
