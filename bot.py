@@ -3897,6 +3897,74 @@ async def cmd_prematch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(f"✅ Канал прематча: {arg}. Пришлю туда ближайший прогноз.")
 
 
+def _ban_candidates(state: BotState, min_n: int = 20, bad: float = -0.05) -> dict:
+    """Что пора отключать: рынки, где факт хуже модели на 5+ п.п.
+
+    Считаем по уже закрытым карточкам: сколько зашло против того, что обещала
+    модель. Рынок с отрицательной разницей на 20+ карточках — кандидат в
+    SKIP_MARKETS (так был найден баскетбольный «тотал меньше»: 43.5% против
+    55.7% на 62 карточках).
+    """
+    res = list(((state.stats or {}).get("results")) or [])
+    by_key: dict[tuple, list] = {}
+    for r in res:
+        if not r or r.get("push"):
+            continue
+        sport = str(r.get("sport") or "")
+        market = str(r.get("market") or "")
+        if not sport or not market:
+            continue
+        by_key.setdefault((sport, market), []).append(r)
+    out = {"bad": [], "good": []}
+    for key, rows in by_key.items():
+        n = len(rows)
+        if n < min_n:
+            continue
+        won = sum(1 for r in rows if r.get("won"))
+        model = sum(float(r.get("p") or 0) for r in rows) / n
+        diff = won / n - model
+        row = {"sport": key[0], "market": key[1], "n": n, "fact": won / n,
+               "model": model, "diff": diff}
+        if diff <= bad:
+            out["bad"].append(row)
+        else:
+            out["good"].append(row)
+    out["bad"].sort(key=lambda x: x["diff"])
+    out["good"].sort(key=lambda x: -x["diff"])
+    return out
+
+
+async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Что пора отключать: рынки, которые систематически хуже модели."""
+    owner = int(getattr(config, "OWNER_CHAT_ID", 0) or 0)
+    chat_id = getattr(getattr(update, "effective_chat", None), "id", 0)
+    if owner and int(chat_id) != owner:
+        await update.message.reply_text("Команда для владельца.")
+        return
+    state: BotState = context.application.bot_data["state"]
+    data = _ban_candidates(state)
+    banned = getattr(config, "SKIP_MARKETS", set()) or set()
+    lines = ["🧹 *Что пора отключать*", ""]
+    if data["bad"]:
+        lines.append("*Хуже модели на 5+ п.п. — отключаем:*")
+        for r in data["bad"]:
+            mark = " (уже выключен)" if (r["sport"], r["market"]) in banned else ""
+            lines.append(f"• {r['sport']} · {r['market']} — {r['n']} карточек, "
+                         f"факт {r['fact'] * 100:.1f}% против модели {r['model'] * 100:.1f}% "
+                         f"({r['diff'] * 100:+.1f} п.п.){mark}")
+    else:
+        lines.append("• Отключать сейчас нечего: ни один рынок не просел на 5+ п.п.")
+    if data["good"]:
+        lines.append("")
+        lines.append("*Лучше модели — это оставляем:*")
+        for r in data["good"][:5]:
+            lines.append(f"• {r['sport']} · {r['market']} — {r['n']} карточек, "
+                         f"{r['fact'] * 100:.1f}% против {r['model'] * 100:.1f}% "
+                         f"({r['diff'] * 100:+.1f} п.п.)")
+    lines += ["", f"_Всего закрытых карточек: {len((state.stats or {}).get('results') or [])}_"]
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
 async def cmd_why(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Почему бот молчал: последние причины пропусков (по одной строке на отрезок)."""
     owner = int(getattr(config, "OWNER_CHAT_ID", 0) or 0)
@@ -4582,6 +4650,7 @@ async def _post_init(app: Application) -> None:
         BotCommand("today", "матчи на сегодня"),
         BotCommand("stats", "статистика и ROI"),
         BotCommand("why", "почему бот молчал по матчу"),
+        BotCommand("ban", "что пора отключать"),
         BotCommand("cards", "открытые карточки"),
         BotCommand("help", "помощь"),
     ])
@@ -4634,6 +4703,7 @@ def main() -> None:
     app.add_handler(CommandHandler("predict", cmd_predict))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("why", cmd_why))
+    app.add_handler(CommandHandler("ban", cmd_ban))
     app.add_handler(CommandHandler("channel", cmd_channel))
     app.add_handler(CommandHandler("max", cmd_max))
     app.add_handler(CommandHandler("stats", cmd_stats))
