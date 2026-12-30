@@ -3050,9 +3050,51 @@ def _state_stall_minutes() -> float:
         return 0.0
 
 
+_SKIPS_FILE = config.DATA_DIR / "skips.json"
+_SKIPS_KEEP = 300
+_SKIPS_SAVED = 0.0
+
+
+_SKIPS_BUF: Optional[list] = None
+
+
+def _skips_load() -> list[dict]:
+    global _SKIPS_BUF
+    if _SKIPS_BUF is None:
+        try:
+            data = json.loads(_SKIPS_FILE.read_text(encoding="utf-8"))
+            _SKIPS_BUF = data if isinstance(data, list) else []
+        except Exception:
+            _SKIPS_BUF = []
+    return _SKIPS_BUF
+
+
+def _skips_add(key: str, msg: str) -> None:
+    """Сохранить причину «почему молчали» — чтобы можно было ответить на вопрос.
+
+    boot.log обрезается до последних 40 строк, и причины пропусков терялись
+    (30.12 так и не удалось восстановить, почему по женской A-Лиге не вышло
+    карточки). Теперь последние 300 причин лежат отдельным файлом.
+    """
+    global _SKIPS_SAVED
+    rows = _skips_load()
+    rows.append({"ts": time.time(), "key": key, "msg": msg})
+    del rows[:-_SKIPS_KEEP]
+    now = time.time()
+    if now - _SKIPS_SAVED < 10:
+        return                        # не чаще раза в 10 секунд пишем на диск
+    _SKIPS_SAVED = now
+    try:
+        _SKIPS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _SKIPS_FILE.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _log_skip(key: str, msg: str) -> None:
     """Пишем причину пропуска не чаще раза в 3 минуты на один отрезок."""
     now = time.time()
+    _skips_add(key, msg)
     if now - _C_LOGGED.get(key, 0.0) < 180:
         return
     _C_LOGGED[key] = now
@@ -3814,6 +3856,27 @@ async def cmd_prematch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(f"✅ Канал прематча: {arg}. Пришлю туда ближайший прогноз.")
 
 
+async def cmd_why(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Почему бот молчал: последние причины пропусков (по одной строке на отрезок)."""
+    owner = int(getattr(config, "OWNER_CHAT_ID", 0) or 0)
+    chat_id = getattr(getattr(update, "effective_chat", None), "id", 0)
+    if owner and int(chat_id) != owner:
+        await update.message.reply_text("Команда для владельца.")
+        return
+    rows = _skips_load()[-12:]
+    if not rows:
+        await update.message.reply_text("Пропусков пока не было.")
+        return
+    lines = ["🤔 *Почему молчали* (последние причины, свежие сверху)", ""]
+    for r in reversed(rows):
+        try:
+            stamp = time.strftime("%d.%m %H:%M", time.localtime(float(r.get("ts") or 0)))
+        except Exception:
+            stamp = "?"
+        lines.append(f"`{stamp}` {r.get('msg')}")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Памятка «как читать прогнозы» — тот же текст, что закреплён в канале."""
     await update.message.reply_text(_cut(PIN_TEXT), parse_mode="Markdown")
@@ -4477,6 +4540,7 @@ async def _post_init(app: Application) -> None:
         BotCommand("max", "статус публикации в MAX"),
         BotCommand("today", "матчи на сегодня"),
         BotCommand("stats", "статистика и ROI"),
+        BotCommand("why", "почему бот молчал по матчу"),
         BotCommand("cards", "открытые карточки"),
         BotCommand("help", "помощь"),
     ])
@@ -4528,6 +4592,7 @@ def main() -> None:
         log.warning("обработчики канала: %s", e)
     app.add_handler(CommandHandler("predict", cmd_predict))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("why", cmd_why))
     app.add_handler(CommandHandler("channel", cmd_channel))
     app.add_handler(CommandHandler("max", cmd_max))
     app.add_handler(CommandHandler("stats", cmd_stats))

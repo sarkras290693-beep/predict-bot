@@ -23,6 +23,10 @@ config.SPORT_MIN_P = {}
 config.SKIP_GRADE_C = False
 # и порог публикации: тест проверяет закрытие итогов, а не отбор
 config.PUBLISH_MIN_P = 0.0
+# сверку с реальной ценой рынка тоже снимаем: 30.12 живая цена на «гол в 1-м
+# тайме» (1.35 при вероятности модели 14%) законно отбраковывала карточку, и
+# тест «итог не закрылся» ругался не на то. Сверку с рынком проверяет odds_test.
+config.MARKET_ODDS_ENABLED = False
 
 sent = []
 class Msg:
@@ -80,6 +84,14 @@ async def main():
         print("   ", last_itog().splitlines()[1] if last_itog() else "")
 
         # ---------- ФУТБОЛ: 1-й тайм -> перерыв ----------
+        # таблицы: в проде их обновляет скан раз в несколько часов, а тест
+        # раньше шёл без них — прогноз по футболу не строился, карточка не
+        # выходила, и проверять было нечего (30.12 «итог тайма не закрылся»).
+        # Таблицы задаём явно: тест не должен зависеть от того, какой матч сегодня
+        # первым попадётся в выдаче (30.12 из-за этого «итог тайма не закрылся» —
+        # у случайного матча не оказалось данных, карточка не строилась).
+        _real_soccer = bot.STANDINGS.soccer
+        bot.STANDINGS.soccer = lambda lg, tid: (1.6, 1.2, 10)
         soc = await sources_espn.fetch_soccer_games(s, "aus.1", "A-Лига Австралии", 2.9)
         sg = soc[0]
         sg.state, sg.period, sg.clock = "live", 1, "20'"
@@ -89,6 +101,7 @@ async def main():
         sg.period, sg.clock = 2, "50'"
         sg.home_score, sg.away_score, sg.ref["clock_secs"] = 2, 1, 3000
         await bot.settle_open_cards(app, [sg])
+        bot.STANDINGS.soccer = _real_soccer
         ok3 = 'ИТОГ' in last_itog() and 'тайма' in last_itog()
         print(f"футбол: карточек {n3 - n2}, итог {'есть' if ok3 else 'НЕТ'}")
         if not ok3: problems.append("футбол: итог тайма не закрылся")
