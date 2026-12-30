@@ -1591,6 +1591,10 @@ def _short_text(meta: dict) -> str:
     p = float(meta.get("p") or 0.0)
     price = float(meta.get("market_price") or 0.0)      # реальная цена Pinnacle
     odds = price if price > 0 else ((1.0 / p) if p > 0.02 else 0.0)
+    # Округляем цену ДО расчёта выплаты: иначе в карточке стоит «кф 1.74», а
+    # выплата посчитана по 1.7355 (1 500 → 2 603 ₽ вместо 2 610 ₽), и подписчик
+    # ловит нестыковку на ровном месте.
+    odds = round(odds, 2)
     stake = float(meta.get("stake") or config.STAKE_RUB)
     payout = stake * odds if odds else 0.0
     gmark = {"A": "🟢 A · сильная", "B": "🟡 B · рабочая",
@@ -1603,7 +1607,7 @@ def _short_text(meta: dict) -> str:
     if len(variants) >= 2:
         real = float(meta.get("market_price") or 0.0)     # цена Pinnacle на ставку
         lines.append("")
-        lines.append("📊 *ВАРИАНТЫ* (расчёт по модели, берём от "
+        lines.append("📊 *ВАРИАНТЫ* (линии и кэфы — расчёт модели, берём от "
                      f"{float(config.MIN_ODDS):.2f})")
         for v in variants[:4]:
             vp = float(v.get("p") or 0.0)
@@ -3256,7 +3260,7 @@ def _inject_market(text: str, meta: dict) -> str:
                             f"кф {price:.2f} · Pinnacle", ln, count=1)
             if "→" in new_ln:      # пересчитываем выплату по реальной цене
                 new_ln = re.sub(r"→ [\d\s\u00a0]+ ₽",
-                                f"→ {stake * price:,.0f} ₽".replace(",", " "),
+                                f"→ {stake * round(price, 2):,.0f} ₽".replace(",", " "),
                                 new_ln, count=1)
             lines[i] = new_ln
         lines.insert(i + 1, extra)
@@ -4191,7 +4195,7 @@ def _prematch_text(p: "prematch.Pick") -> str:
     else:
         when = msk.strftime("%d.%m, %H:%M МСК")
     stake = float(config.STAKE_RUB)
-    payout = stake * p.price
+    payout = stake * round(p.price, 2)
     lines = [
         f"{icon} *ПРЕМАТЧ · {p.league_ru}*",
         "━━━━━━━━━━━━━━━",

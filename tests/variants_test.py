@@ -49,6 +49,17 @@ def check_block(name: str, text: str, meta: dict, want_it: bool) -> None:
        f"{name}: у каждого варианта подписано «по модели от …», а не голый «кф»")
     ok(all("· кф " not in ln for ln in block),
        f"{name}: расчётная цена не выдаётся за котировку конторы")
+    # выплата должна совпадать с показанным кэфом: 1 500 × 1.74 = 2 610 ₽
+    money = [ln for ln in card.splitlines() if ln.startswith("💰")]
+    if money:
+        import re as _re
+        m = _re.search(r"от (\d+\.\d+) · \d+% · 1 500 ₽ → ([\d\s]+) ₽", money[0])
+        if m:
+            shown = float(m.group(1))
+            paid = float(m.group(2).replace(" ", ""))
+            ok(abs(paid - 1500 * shown) <= 1,
+               f"{name}: выплата посчитана по той же цене, что в карточке "
+               f"({paid:.0f} = 1 500 × {shown})")
     ok(len(vs) >= 3, f"{name}: вариантов {len(vs)} (нужно ≥3)")
     picks = [v for v in vs if v.get("pick")]
     ok(len(picks) == 1, f"{name}: выбран ровно один вариант ({len(picks)})")
