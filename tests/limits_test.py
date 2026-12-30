@@ -15,6 +15,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, "/home/user/predict_bot")
 os.environ.setdefault("STATE_LOCAL_ONLY", "1")
@@ -52,6 +53,7 @@ def allowed(state, p=0.60, grade="B"):
 
 
 print("дневной бюджет")
+_real_today = bot._published_today
 bot._published_today = lambda st: st._today
 bot._published_last_hour = lambda st: st._hour
 config.CHANNEL_LIMITS = True
@@ -62,6 +64,16 @@ config.CHANNEL_P_TIERS = ((0.5, 0.05), (0.8, 0.10))
 
 st = FakeState(published_today=0)
 ok(allowed(st, p=0.56), "в начале дня проходит карточка 56%")
+
+print("счётчик не тянет за собой посты до включения лимитов")
+now = time.time()
+config.CHANNEL_LIMITS_SINCE = now - 1800                 # лимиты включили полчаса назад
+st = FakeState()
+st.stats["pub_ts"] = [now - 3600, now - 1200, now]       # первый пост — до включения
+bot._published_today = _real_today
+ok(bot._published_today(st) == 2, f"считаются только посты после включения ({bot._published_today(st)})")
+bot._published_today = lambda x: x._today
+config.CHANNEL_LIMITS_SINCE = 0.0
 st = FakeState(published_today=59)
 ok(not allowed(st, p=0.64), "перед концом бюджета планка 65% — 64% не проходит")
 ok(allowed(st, p=0.70), "самая сильная всё равно проходит")

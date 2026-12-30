@@ -2863,8 +2863,24 @@ def _bans(state: BotState) -> set:
 
 
 def _published_today(state: BotState) -> int:
+    """Сколько карточек ушло в канал за сегодня (с момента включения лимитов).
+
+    Считаем по меткам публикаций, а не по старому дневному счётчику: он включал
+    посты, вышедшие до появления лимитов, и канал мгновенно упирался в потолок.
+    """
     day = settler.day_key()
-    return int((state.stats.get("published") or {}).get(day, 0))
+    since = float(getattr(config, "CHANNEL_LIMITS_SINCE", 0.0) or 0.0)
+    n = 0
+    for ts in _pub_times(state):
+        if ts < since:
+            continue
+        try:
+            if settler.day_key(ts) == day:
+                n += 1
+        except TypeError:
+            if settler.day_key() == day:
+                n += 1
+    return n
 
 
 def _pub_times(state: BotState) -> list[float]:
