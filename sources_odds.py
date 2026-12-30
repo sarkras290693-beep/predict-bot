@@ -74,10 +74,20 @@ MAIN_PERIODS: dict[str, tuple[int, ...]] = {"hockey": (0, 6)}
 
 
 def _main_periods(sport: str, period) -> tuple[int, ...]:
-    """Периоды, в которых лежит основной рынок (для отбора тоталов/фор)."""
+    """Периоды Pinnacle, в которых лежит нужный нам отрезок.
+
+    У Pinnacle своя нумерация: у баскетбола четверти — это 5, 6, 7, 8, а не
+    1..4. Из-за этого живые цены на четверти не находились вообще (в журнале
+    «нет цены на период 1»), и карточки по четвертям уходили с расчётным кэфом
+    вместо реального. Проверено вживую на NBL: период 1 → пусто,
+    период 5 → over 1.943 / under 1.877.
+    """
     if period in (None, 0):
         return MAIN_PERIODS.get(sport, (0,))
-    return (int(period),)
+    pnum = int(period)
+    if sport == "basketball" and 1 <= pnum <= 4:
+        return (pnum + 4,)
+    return (pnum,)
 
 _TRANSLIT = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",

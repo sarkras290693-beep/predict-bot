@@ -52,6 +52,10 @@ ok(so._main_periods("hockey", 0) == (0, 6), "хоккей: полный матч
 ok(so._main_periods("soccer", 0) == (0,), "футбол: только период 0")
 ok(so._main_periods("basketball", 0) == (0,), "баскетбол: только период 0")
 ok(so._main_periods("hockey", 2) == (2,), "явно запрошенный 2-й период не расширяется")
+ok(so._main_periods("basketball", 1) == (5,), "баскетбол: 1-я четверть у Pinnacle — период 5")
+ok(so._main_periods("basketball", 4) == (8,), "баскетбол: 4-я четверть — период 8")
+ok(so._main_periods("soccer", 2) == (2,), "футбол: 2-й тайм — период 2 (как у Pinnacle)")
+ok(so._main_periods("hockey", 3) == (3,), "хоккей: 3-й период — период 3")
 
 print("фильтр рынков")
 
