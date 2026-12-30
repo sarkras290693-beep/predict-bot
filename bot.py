@@ -1877,6 +1877,42 @@ def _ladder_block(legs: list[dict], main_line: Optional[float] = None,
     return out
 
 
+def _prefer_strongest(pick: str, p_pick: float, short: str, pick_meta: dict,
+                      cands: list, sport: str, already_shrunk: bool = False
+                      ) -> tuple[str, float, str, dict]:
+    """Ставка = самый вероятный вариант, по которому кэф не ниже MIN_ODDS.
+
+    _apply_selection иногда подменяет рынок линией тотала (цель — вероятность
+    около 60%), и в карточке оказывается ставка слабее варианта из списка
+    (30.12: футбол — в «БЕРЁМ» тотал 1.5 с 43%, а ИТБ гостей 46%).
+    Владелец попросил брать самый высокий процент — здесь это и правим.
+    """
+    cur = float((pick_meta or {}).get("p") or p_pick or 0.0)
+    best = None
+    for item in cands or []:
+        try:
+            label, pp, sh, m = item[0], float(item[1]), item[2], item[3]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not already_shrunk:
+            pp = _shrink(pp, sport)
+        if pp > _P_CAP + 1e-9 or pp <= cur + 1e-6:
+            continue
+        if 1.0 / pp < MIN_ODDS - 1e-9:
+            continue
+        if best is None or pp > best[1]:
+            best = (label, pp, sh, m)
+    if not best:
+        return pick, p_pick, short, pick_meta
+    label, pp, sh, m = best
+    merged = dict(m, p=pp, stake=config.STAKE_RUB,
+                  legs=(pick_meta or {}).get("legs"),
+                  grade=(pick_meta or {}).get("grade"),
+                  signals=(pick_meta or {}).get("signals", ""),
+                  exp=(pick_meta or {}).get("exp"))
+    return label, pp, sh, merged
+
+
 def _pick_block(pick: str, p: float, short: str,
                 alts: list[tuple[str, float, str]],
                 meta: Optional[dict] = None) -> list[str]:
@@ -1902,6 +1938,15 @@ def _pick_block(pick: str, p: float, short: str,
             except (TypeError, ValueError, IndexError):
                 continue
         rows.sort(key=lambda x: -x[1])          # сверху самый вероятный
+        seen: set[str] = set()                  # одна и та же ставка не дважды
+        uniq = []
+        for l, pp, sel in rows:
+            k = str(l).strip().lower()
+            if k in seen:
+                continue
+            seen.add(k)
+            uniq.append((l, pp, sel))
+        rows = uniq
         meta["variants"] = [{"label": l,
                              "p": round(max(0.0, min(0.999, pp)), 4),
                              "pick": bool(sel),
@@ -2016,6 +2061,8 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
         pick, p_pick, short, pick_meta = _pick([])      # пусто → карточка будет «ПРОПУСК»
     alts = sorted([c for c in shrunk if c[0] != pick and c[1] >= hfloor], key=lambda x: -x[1])
 
+    pick, p_pick, short, pick_meta = _prefer_strongest(
+        pick, p_pick, short, pick_meta, shrunk, "hockey", already_shrunk=True)
     lines += _pick_block(pick, p_pick, short, alts, pick_meta)
     legs = _ladder(_seg_mean(f, "hockey"), _total_sd(f, "hockey"), 0.5, config.STAKE_RUB, True)
     legs = _reodds([dict(l, p=_shrink(float(l["p"]), "hockey")) for l in legs],
@@ -2137,11 +2184,13 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
          _mk_meta(g, "basketball", period, gen, "it_home_over", f.home_line, home_it, f.p_home_over)),
         (away_it, f.p_away_over, f"ИТБ {g.away} {f.away_line:.1f}",
          _mk_meta(g, "basketball", period, gen, "it_away_over", f.away_line, away_it, f.p_away_over)),
-        (winner_label, p_winner, "",
+        (winner_label, p_winner,
+         (f"{g.home} больше в {prep}" if f.p_home_more >= f.p_away_more
+          else f"{g.away} больше в {prep}"),
          _mk_meta(g, "basketball", period, gen,
                   "home_more" if f.p_home_more >= f.p_away_more else "away_more", 0.0,
                   winner_label, p_winner)),
-        (both_label, f.p_both_min, "",
+        (both_label, f.p_both_min, f"обе наберут {f.team_line:.0f}+",
          _mk_meta(g, "basketball", period, gen, "both_min", f.team_line, both_label, f.p_both_min)),
     ]
     pick, p_pick, short, pick_meta = _pick(cands)
@@ -2159,6 +2208,8 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
     if short.startswith(("ТБ", "ТМ")):
         short += " (сумма двух)"
     p_pick = float((pick_meta or {}).get("p") or p_pick)
+    pick, p_pick, short, pick_meta = _prefer_strongest(
+        pick, p_pick, short, pick_meta, cands, "basketball")
     lines += _pick_block(pick, p_pick, short, alts, pick_meta)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
                            under=((pick_meta or {}).get("market") == "total_under"))
@@ -2262,6 +2313,8 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float,
         preserve_market=bool(scored_now))
     pick, short = _sync_pick(pick, short, pick_meta)
     p_pick = float((pick_meta or {}).get("p") or p_pick)
+    pick, p_pick, short, pick_meta = _prefer_strongest(
+        pick, p_pick, short, pick_meta, cands, "soccer")
     lines += _pick_block(pick, p_pick, short, alts, pick_meta)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
                            under=((pick_meta or {}).get("market") == "total_under"))
