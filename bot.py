@@ -2633,8 +2633,11 @@ def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
     pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
     score = g.score_str.replace(":", " : ")
+    subs = [_lead_line(g)]
+    if int(f.scored or 0) > int(g.home_score or 0) + int(g.away_score or 0):
+        subs.append("⏱ табло ещё не обновилось — гол был мгновением раньше")
     lines = _head("🚨", g.league_ru, f"гол в {h} тайме", "",
-                  f"{g.home} {score} {g.away}", [_lead_line(g)])
+                  f"{g.home} {score} {g.away}", subs)
     lines += _pick_block(pick, p_pick, short, alts, pick_meta)
     legs = _ladder(_seg_mean(f, "soccer"), _total_sd(f, "soccer"), 0.5, config.STAKE_RUB)
     if pick_meta:
@@ -2804,19 +2807,15 @@ async def _soccer_half_forecast(app: Application, g: Game, half: int) -> tuple[O
     except Exception as e:
         log.warning("soccer summary %s: %s", g.id, e)
 
-    # Бывает, что в протоколе ESPN висит гол, которого нет в счёте (отменили после
-    # просмотра, или минута попала в соседний тайм). 30.12 из-за этого вышла
-    # карточка «тотал 1-го тайма больше 2.5» при счёте 0:0. Верим счёту, а не
-    # протоколу: голов в отрезке не может быть больше, чем всего в матче.
+    # 30.12: табло ESPN показывало 0:0, а в протоколе гол уже был — счёт обновляется
+    # с задержкой в несколько секунд. Протокол вернее, поэтому голов не убираем, но
+    # расхождение видно в журнале, а в карточке появляется пояснение (см. ниже).
     total_now = int(g.home_score or 0) + int(g.away_score or 0)
     if sum(goals_h1) > total_now:
-        log.info("футбол %s: протокол тайма %s против счёта %s — берём счёт",
-                 g.id, sum(goals_h1), f"{total_now}")
-        _note(f"футбол %s: протокол тайма расходится со счётом, верим счёту" % g.id)
-        goals_h1 = (max(0, min(goals_h1[0], int(g.home_score or 0))),
-                    max(0, min(goals_h1[1], int(g.away_score or 0))))
-        if sum(goals_h1) > total_now:
-            goals_h1 = (0, 0)
+        log.info("футбол %s: протокол тайма %s, на табло %s — табло отстаёт",
+                 g.id, sum(goals_h1), total_now)
+        _note(f"футбол {g.id}: табло отстаёт от протокола "
+              f"({sum(goals_h1)} гола в тайме, в счёте {total_now})")
 
     if g.source == "espn":
         h = STANDINGS.soccer(g.ref.get("league_key", ""), g.ref.get("home_id", ""))
