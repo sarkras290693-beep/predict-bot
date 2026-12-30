@@ -2619,8 +2619,14 @@ def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
     p_any_rem = 1 - math.exp(-max(0.0, f.exp_remaining))
     total_label = f"тотал {half}-го тайма больше {f.scored + 1.5:.1f}"
     hl = f"{half}-го тайма"
-    cands = [(total_label, f.p_over_1_5, f"ТБ {f.scored + 1.5:.1f}",
-              _mk_meta(g, "soccer", half, hl, "total_over", f.scored + 1.5, total_label, f.p_over_1_5)),
+    # Вероятность считаем ДЛЯ СВОЕЙ линии: при уже забитом голе линия 2.5 — это
+    # «ещё минимум два», а не «тотал тайма выше 1.5». Раньше сюда подставлялась
+    # p для 1.5, и карточка обещала 60% на тотал 2.5 при ожидании 1.0 гола.
+    rem_ = max(0.0, f.exp_remaining)
+    p_total_line = (1 - math.exp(-rem_) * (1 + rem_)) if f.scored else f.p_over_1_5
+    cands = [(total_label, p_total_line, f"ТБ {f.scored + 1.5:.1f}",
+              _mk_meta(g, "soccer", half, hl, "total_over", f.scored + 1.5, total_label,
+                       p_total_line)),
              ("ещё гол до конца тайма", p_any_rem, "",
               _mk_meta(g, "soccer", half, hl, "goal_in_period", int(f.scored or 0),
                        "ещё гол до конца тайма", p_any_rem))]
@@ -2797,6 +2803,20 @@ async def _soccer_half_forecast(app: Application, g: Game, half: int) -> tuple[O
                 goals_h1 = (goals_h1[0], goals_h1[1] + 1)
     except Exception as e:
         log.warning("soccer summary %s: %s", g.id, e)
+
+    # Бывает, что в протоколе ESPN висит гол, которого нет в счёте (отменили после
+    # просмотра, или минута попала в соседний тайм). 30.12 из-за этого вышла
+    # карточка «тотал 1-го тайма больше 2.5» при счёте 0:0. Верим счёту, а не
+    # протоколу: голов в отрезке не может быть больше, чем всего в матче.
+    total_now = int(g.home_score or 0) + int(g.away_score or 0)
+    if sum(goals_h1) > total_now:
+        log.info("футбол %s: протокол тайма %s против счёта %s — берём счёт",
+                 g.id, sum(goals_h1), f"{total_now}")
+        _note(f"футбол %s: протокол тайма расходится со счётом, верим счёту" % g.id)
+        goals_h1 = (max(0, min(goals_h1[0], int(g.home_score or 0))),
+                    max(0, min(goals_h1[1], int(g.away_score or 0))))
+        if sum(goals_h1) > total_now:
+            goals_h1 = (0, 0)
 
     if g.source == "espn":
         h = STANDINGS.soccer(g.ref.get("league_key", ""), g.ref.get("home_id", ""))
@@ -3637,6 +3657,36 @@ def _inject_market(text: str, meta: dict) -> str:
     return text
 
 
+def _stair_mismatch(meta: dict) -> str:
+    """Цифры в ставке расходятся с её же лестницей линий -> возвращаем описание.
+
+    Зачем: 30.12 в канал ушла карточка «тотал 1-го тайма больше 2.5 — 60 %», а в
+    блоке выплат та же линия 2.5 стояла на 34 %. Причина — вероятность от одного
+    рынка («ещё гол») приклеилась к ярлыку другого (тотал 2.5). Ловим это здесь,
+    у самой публикации: все карточки проходят через одну точку.
+    """
+    m = (meta or {})
+    if (m.get("market") or "") not in ("total_over", "total_under"):
+        return ""
+    try:
+        line = round(float(m.get("line")), 1)
+    except (TypeError, ValueError):
+        return ""
+    p_say = float(m.get("p") or 0)
+    for leg in (m.get("legs") or []):
+        try:
+            if abs(float(leg.get("line")) - line) > 1e-6:
+                continue
+        except (TypeError, ValueError):
+            continue
+        p_leg = float(leg.get("p") or 0)
+        if abs(p_leg - p_say) > 0.12:
+            return (f"линия {line:g}: в ставке {p_say * 100:.0f} %, "
+                    f"в её же лестнице {p_leg * 100:.0f} %")
+        return ""
+    return ""
+
+
 async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
                         what: str) -> bool:
     """Публикуем карточку и помечаем отрезок — или пропускаем и НЕ помечаем.
@@ -3645,6 +3695,12 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
     появляются данные (удары, броски, перевес), карточка выйдет на следующем скане.
     """
     state: BotState = app.bot_data["state"]
+    # Единая точка проверки цифр: кривую карточку не публикуем ни в канал, ни в личку.
+    _bad = _stair_mismatch(meta or {})
+    if _bad:
+        _note(f"НЕ ПУБЛИКУЮ {key}: {_bad}")
+        _log_skip(key, f"цифры в карточке расходятся — {_bad} · {key}")
+        return False
     # Единая точка: если на этот отрезок ставка уже вышла — вторую не даём.
     # Проверка стоит здесь, а не только в обработчиках, чтобы никакой путь
     # публикации не мог поменять ставку внутри четверти/периода/тайма/сета.
