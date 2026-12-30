@@ -117,7 +117,7 @@ async def main() -> None:
     ok(config.ONE_BET_PER_PERIOD is True, "одна ставка на отрезок включена")
     ok(config.LIVE_POLICY.get("basketball", {}).get("grades") == ("A",),
        "по баскетболу публикуем только оценку A (поэтому в тесте A)")
-    ok("soccer" not in config.LIVE_POLICY, "футбол в лайве выключен — по факту минус")
+    ok("soccer" in config.LIVE_POLICY, "футбол в лайве включён (возвращён 30.12)")
 
 
 asyncio.run(main())

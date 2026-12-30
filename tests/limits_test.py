@@ -131,8 +131,6 @@ ok(not gate_ok("basketball", "total_under"), "баскетбольный «то�
 ok(gate_ok("basketball", "total_over"), "баскетбольный «тотал больше» проходит")
 ok(gate_ok("hockey", "total_under"), "хоккейный «тотал меньше» не тронут")
 ok(gate_ok("hockey", "total_under"), "хоккейный «тотал меньше» не тронут")
-ok(not gate_ok("soccer", "total_under"),
-   "футбол в лайве выключен целиком (и «меньше», и «больше») — по факту минус")
 
 print("поток не режется по количеству")
 config.CHANNEL_LIMITS = False
@@ -145,7 +143,8 @@ bot._published_today = lambda st: st._today
 
 print("политика по видам в лайве (качество вместо количества)")
 config.LIVE_POLICY = {"basketball": {"grades": ("A",), "min_p": 0.55},
-                      "hockey": {"grades": ("A", "B"), "min_p": 0.55}}
+                      "hockey": {"grades": ("A", "B"), "min_p": 0.55},
+                      "soccer": {"grades": ("A", "B"), "min_p": 0.55}}
 config.LIVE_POLICY_EXCEPTIONS = {("soccer", "corners"): {"grades": ("A", "B"), "min_p": 0.57}}
 
 
@@ -162,7 +161,8 @@ def gate2(sport, market="total_over", p=0.70, grade="A", unit=None):
     return bot._gate(app, f"{sport}:{market}:{unit}", meta, "теста")
 
 
-ok(not gate2("soccer"), "футбол в лайве не публикуем (по факту минус)")
+ok(gate2("soccer"), "футбол в лайве публикуем (возвращён 30.12, считаем заново)")
+ok(not gate2("soccer", p=0.50), "футбол ниже 55% не берём")
 ok(gate2("soccer", unit="corners"), "угловые — исключение, публикуем")
 ok(not gate2("soccer", unit="corners", p=0.56), "угловые ниже 57% не берём")
 ok(gate2("basketball", p=0.60, grade="A"), "баскетбол, оценка A — проходит")
