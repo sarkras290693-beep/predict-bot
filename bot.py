@@ -518,6 +518,19 @@ def _cut(text: str, limit: int = 3900) -> str:
     return cut[:i] if i > 0 else cut
 
 
+async def _reply_safe(update: Update, text: str) -> None:
+    """Ответ в личку: если разметка не прошла — отправляем тот же текст без неё.
+
+    Иначе при кривой звёздочке Telegram отвечает 400, команда «молчит», и
+    кажется, что бот умер, хотя он жив (случай 30.12).
+    """
+    try:
+        await update.message.reply_text(_cut(text), parse_mode="Markdown")
+    except TelegramError as e:
+        log.warning("ответ без разметки: %s", e)
+        await update.message.reply_text(_cut(text))
+
+
 def _sig(meta: dict) -> str:
     """Подпись ставки без id игры: команды + отрезок + рынок + линия.
 
@@ -4067,22 +4080,19 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     alive = "🟢 бот на связи" if mins < 5 else f"🟠 скан не идёт уже {mins} мин"
     await update.message.reply_text(
         f"{alive} · открытых карточек {len(state.cards)}")
-    await update.message.reply_text(
-        settler.summary_text(state.stats, title="ЛАЙВ · статистика", epoch=_epoch(state),
-                             qepoch=_qepoch(state)),
-        parse_mode="Markdown")
+    await _reply_safe(update, settler.summary_text(
+        state.stats, title="ЛАЙВ · статистика", epoch=_epoch(state),
+        qepoch=_qepoch(state)))
     pre = _prematch_summary(state)
-    await update.message.reply_text(
-        pre or "🎯 *ПРЕМАТЧ*\nЗакрытых предматчевых прогнозов пока нет — "
-               "первая статистика появится после первых матчей.",
-        parse_mode="Markdown")
+    await _reply_safe(update, pre or "🎯 *ПРЕМАТЧ*\nЗакрытых предматчевых прогнозов "
+                                    "пока нет — первая статистика появится после первых матчей.")
 
 
 async def cmd_rez(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Разбор статистики: рынки, лиги, полосы вероятности, слабые часы."""
     state: BotState = context.application.bot_data["state"]
     text = settler.breakdown_text(state.stats.get("results") or [], epoch=_epoch(state))
-    await update.message.reply_text(_cut(text), parse_mode="Markdown")
+    await _reply_safe(update, text)
 
 
 async def cmd_cards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
