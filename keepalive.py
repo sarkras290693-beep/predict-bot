@@ -73,6 +73,21 @@ def save() -> bool:
 
     Возвращает True при успехе. Любая проблема печатается в лог целиком,
     чтобы её было видно в логах GitHub Actions.
+
+    Почему именно так (30.12, третий случай «тишины»):
+
+      Первая версия сначала коммитила, потом пушила, а при отказе пыталась
+      сделать rebase/merge с origin. В прогоне 03:14–03:40 UTC это кончилось
+      «! [rejected] non-fast-forward» и «fatal: refusing to merge unrelated
+      histories» (клон мелкий, общего предка нет) — 25 минут состояние не
+      уезжало, супервизор мягко остановился, а следующий запуск по расписанию
+      был только через 3 часа. Бот молчал 2 часа.
+
+      Теперь порядок обратный и без rebase/merge:
+        1) fetch свежего верха ветки,
+        2) reset --soft на этот верх (наши изменения data/ остаются
+           подготовленными к коммиту),
+        3) коммит и push — всегда fast-forward.
     """
     data = ROOT / "data"
     if not data.exists():
@@ -94,28 +109,37 @@ def save() -> bool:
         print("[state] изменений в data/ нет", flush=True)
         return True
 
+    br = branch()
+    print(f"[state] ветка: {br}", flush=True)
+
+    def align() -> None:
+        """Поставить наш коммит ровно на верх удалённой ветки.
+
+        reset БЕЗ --soft (то есть --mixed): он двигает верх ветки и приводит
+        список файлов к удалённому, а файлы на диске не трогает. Дальше
+        добавляем к коммиту только data/ — то есть наше состояние. Так коммит
+        не может «откатить» код, если прогон стартовал со старого коммита
+        (запуск из очереди пиннит старый SHA — именно это и случилось 30.12).
+        """
+        if run("fetch", "-q", "origin", br, label="git fetch"):
+            base = f"origin/{br}"
+        else:
+            base = "FETCH_HEAD"
+        run("reset", "-q", base, label=f"git reset {base}")
+        run("add", "-f", "data", label="git add после сброса")
+
+    align()
     run("-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com",
         "commit", "-qm", "state: %d" % int(time.time()), label="git commit")
 
-    br = branch()
-    print(f"[state] ветка: {br}", flush=True)
-    for attempt in range(1, 5):
-        # 1) обычный путь: ветка не двигалась — просто пушим
+    for attempt in range(1, 4):
         if run("push", "-q", "origin", f"HEAD:{br}", label=f"git push (попытка {attempt})"):
             print(f"[state] сохранено, попытка {attempt}", flush=True)
             return True
-        # 2) ветку увели (например, туда пушил человек) — подтягиваем и переигрываем
-        run("rebase", "--abort", label="git rebase --abort")
-        run("fetch", "-q", "origin", br, label=f"git fetch (попытка {attempt})")
-        r = git("rebase", "-q", f"origin/{br}")
-        if r.returncode != 0:
-            # переиграть не удалось: остаёмся на своей ветке и СЛИВАЕМ удалённую,
-            # оставляя наше состояние (data/) главным. Так публикации не теряются.
-            run("rebase", "--abort", label="git rebase --abort (2)")
-            run("reset", "-q", "--hard", "ORIG_HEAD", label="git reset к своему коммиту")
-            run("fetch", "-q", "origin", br, label="git fetch (после отката)")
-            run("merge", "-q", "--no-edit", "-X", "ours", f"origin/{br}",
-                label="git merge (наше data главнее)")
+        # кто-то успел запушить между нашими шагами — снова выравниваем базу
+        align()
+        run("-c", "user.name=bot", "-c", "user.email=bot@users.noreply.github.com",
+            "commit", "-qm", "state: %d" % int(time.time()), label="git commit (повтор)")
         time.sleep(3)
     print("[state] НЕ УДАЛОСЬ сохранить состояние", flush=True)
     return False

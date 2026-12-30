@@ -4061,6 +4061,12 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Показать статистику по закрытым прогнозам прямо в чате."""
     state: BotState = context.application.bot_data["state"]
+    # «жив ли бот» — первым делом: если статистика молчит, сразу видно, что
+    # скан не идёт, а не приходится гадать по времени последней карточки
+    mins = int(max(0.0, time.time() - float(getattr(state, "last_scan", time.time()))) / 60)
+    alive = "🟢 бот на связи" if mins < 5 else f"🟠 скан не идёт уже {mins} мин"
+    await update.message.reply_text(
+        f"{alive} · открытых карточек {len(state.cards)}")
     await update.message.reply_text(
         settler.summary_text(state.stats, title="ЛАЙВ · статистика", epoch=_epoch(state),
                              qepoch=_qepoch(state)),
