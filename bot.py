@@ -1841,6 +1841,12 @@ def _short_text(meta: dict) -> str:
                 tail += f" (в конторе {real:.2f})"
             lines.append(f"├ {v.get('label')} — {vp * 100:.0f}%{tail}"
                          + (" ✅" if v.get("pick") else ""))
+    elif len(variants) == 1:
+        # Владелец спросил, почему одна карточка с вариантами, а другая короткая.
+        # Варианты показываем, когда их есть из чего выбирать: остальные давали
+        # меньше 3% — писать такое в канал смысла нет. Скажем это прямо.
+        lines.append("")
+        lines.append("📊 _вариантов было мало: остальные давали меньше 3%_")
     lines.append(f"🎯 БЕРЁМ: {_short_bet(meta)}")
     if odds:
         word = "кф" if price > 0 else "по модели от"
