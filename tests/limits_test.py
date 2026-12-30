@@ -52,6 +52,11 @@ def allowed(state, p=0.60, grade="B"):
     return bot._channel_allowed(state, meta)
 
 
+print("живые настройки канала (из config.py)")
+ok(config.CHANNEL_MAX_PER_HOUR >= 12, f"в час не меньше 12 карточек ({config.CHANNEL_MAX_PER_HOUR})")
+ok(config.CHANNEL_MAX_PER_DAY >= 100, f"в сутки не меньше 100 карточек ({config.CHANNEL_MAX_PER_DAY})")
+ok(config.CHANNEL_MAX_PER_HOUR <= config.CHANNEL_MAX_PER_DAY, "часовой лимит не больше суточного")
+
 print("дневной бюджет")
 _real_today = bot._published_today
 bot._published_today = lambda st: st._today
@@ -81,6 +86,16 @@ st = FakeState(published_today=60)
 ok(not allowed(st, p=0.90), "бюджет кончился — в канал не идём даже с 90%")
 st = FakeState(published_today=10, hour=6)
 ok(not allowed(st, p=0.90), "лимит в час соблюдается")
+
+print("видно, почему карточка не пошла в канал")
+ok("в час" in bot._channel_block_reason(FakeState(published_today=10, hour=6), {"p": 0.9}),
+   "упирается в час — так и пишем")
+ok("в сутки" in bot._channel_block_reason(FakeState(published_today=60, hour=1), {"p": 0.9}),
+   "кончился день — пишем про сутки")
+ok("планка" in bot._channel_block_reason(FakeState(published_today=59, hour=1), {"p": 0.60}),
+   "слабая карточка — пишем про планку дня")
+ok(bot._channel_block_reason(FakeState(published_today=0, hour=0), {"no_channel": True}) ==
+   "рынок платит меньше расчётного", "цена рынка ниже расчётной — отдельная причина")
 
 print("планка растёт по бюджету")
 ok(bot._channel_floor(FakeState(published_today=0)) == 0.55, "в начале — 55%")

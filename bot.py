@@ -358,8 +358,9 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
 
     # 1) Канал — короткая версия (если не выбрали лимит на этот час)
     if config.CHANNEL and not to_channel:
-        log.info("канал пропущен (лимит %s/час): карточка только в личку владельцу",
-                 config.CHANNEL_MAX_PER_HOUR)
+        why = _channel_block_reason(state, meta)
+        log.info("канал пропущен (%s): карточка только в личку владельцу", why)
+        _log_skip(_card_key(meta), f"в канал не пошла — {why} · {_card_key(meta)}")
     if config.CHANNEL and to_channel:
         for attempt in (1, 2):
             try:
@@ -2943,6 +2944,27 @@ def _channel_allowed(state: "BotState", meta: Optional[dict]) -> bool:
     if grade == "C":
         return hour < min(4, config.CHANNEL_MAX_PER_HOUR)
     return True
+
+
+def _channel_block_reason(state: "BotState", meta: Optional[dict]) -> str:
+    """Почему карточка не пошла в канал — чтобы это было видно в журнале.
+
+    Раньше на любой случай писалось «лимит N в час», и по журналу нельзя было
+    понять, режем ли мы поток лимитом или карточка просто слабая.
+    """
+    if (meta or {}).get("no_channel"):
+        return "рынок платит меньше расчётного"
+    if not getattr(config, "CHANNEL_LIMITS", False):
+        return "канал выключен"
+    if _published_last_hour(state) >= config.CHANNEL_MAX_PER_HOUR:
+        return f"лимит {config.CHANNEL_MAX_PER_HOUR} в час"
+    if _published_today(state) >= config.CHANNEL_MAX_PER_DAY:
+        return f"лимит {config.CHANNEL_MAX_PER_DAY} в сутки"
+    p_meta = float((meta or {}).get("p") or 0.0)
+    floor = _channel_floor(state)
+    if p_meta and p_meta < floor:
+        return f"планка дня {floor * 100:.0f}%, у карточки {p_meta * 100:.0f}%"
+    return "слабых в этот час уже хватило"
 
 
 def _channel_floor(state: "BotState") -> float:
