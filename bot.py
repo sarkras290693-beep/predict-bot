@@ -626,11 +626,59 @@ def _flood_pause(e: Exception) -> float:
     return max(1.0, min(30.0, secs))
 
 
+async def _post_orphan_itog(app: Application, card: dict, tail: str, key: str) -> bool:
+    """Опубликовать итог карточки, чьи посты потерялись.
+
+    Такое бывает, когда бот опубликовал карточку, а состояние сохранить не
+    успел (30.12: прогон потерял связь с репозиторием). Прогноз в канале есть,
+    итога нет — теперь итог приходит отдельным сообщением, и карточка попадает
+    в статистику на общих основаниях.
+    """
+    meta = card.get("meta") or {}
+    head = "🏁 *ИТОГ · восстановлено*"
+    teams = " — ".join(x for x in (meta.get("home"), meta.get("away")) if x)
+    seg = meta.get("segment") or meta.get("period_label") or ""
+    lines = [head]
+    if teams:
+        lines.append(f"_{teams}{(' · ' + seg) if seg else ''}_")
+    if meta.get("bet_text"):
+        lines.append(f"🎯 БЕРЁМ: {meta['bet_text']}")
+    if tail:
+        lines.append("")
+        lines.append(tail)
+    text = _cut("\n".join(lines))
+    sent = 0
+    targets = [config.CHANNEL] if config.CHANNEL else []
+    owner = int(getattr(config, "OWNER_CHAT_ID", 0) or 0)
+    if owner:
+        targets.append(owner)
+    for chat in targets:
+        try:
+            await app.bot.send_message(chat, text, parse_mode="Markdown")
+            sent += 1
+        except TelegramError as e:
+            log.warning("итог-восстановление %s в %s: %s", key, chat, e)
+            try:
+                await app.bot.send_message(chat, text)
+                sent += 1
+            except TelegramError as e2:
+                log.warning("итог-восстановление без разметки: %s", e2)
+        await asyncio.sleep(1.5)
+    if sent:
+        _note(f"итог без поста (восстановление) · {key}")
+    return bool(sent) or not targets
+
+
 async def _append_itog(app: Application, card: dict, tail: str, key: str,
                        short_tail: str = "") -> bool:
     """Дописать итог во ВСЕ посты карточки. Возвращает True, если хоть один обновлён."""
     texts = card.get("texts") or {}
     refs = card.get("refs") or []
+    if not refs:
+        # Посты карточки неизвестны (например, состояние тогда не сохранилось).
+        # Раньше такая карточка молча уходила в статистику — в канале ни итога,
+        # ни объяснения. Теперь сообщаем итог отдельным сообщением.
+        return await _post_orphan_itog(app, card, tail or short_tail, key)
     done = 0
     for chat_id, message_id in refs:
         if done:
@@ -2801,6 +2849,14 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
     if not meta.get("p") or float(meta.get("p") or 0.0) <= 0.02:
         _log_skip(key, f"нечего ставить (нет рынка в диапазоне): пропуск {what} · {key}")
         return False
+    # Сохранение состояния сломалось (сеть, ветка, лимиты) — новые карточки не
+    # берём: иначе пост уйдёт в канал, а в сохранённом состоянии его не будет и
+    # итог считать будет не по чему. Уже вышедшие карточки продолжаем закрывать.
+    stall = _state_stall_minutes()
+    if stall >= float(getattr(config, "STATE_STALL_BLOCK_MIN", 20)):
+        _log_skip(key, f"состояние не сохраняется {int(stall)} мин — "
+                       f"новые карточки не публикуем · {key}")
+        return False
     # В канал и в личку идёт только «зелёное» и «жёлтое» — A и B.
     # Оценка C («наблюдение») не публикуется вовсе: 29.12 такие карточки
     # составляли больше половины потока и выглядели как шлак.
@@ -2839,6 +2895,24 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
         _log_skip(key, f"дневной лимит {pub}/{config.MAX_CARDS_PER_DAY}: пропуск {what} · {key}")
         return False
     return True
+
+
+def _state_stall_minutes() -> float:
+    """Сколько минут состояние не уезжает в репозиторий (0 — не знаем).
+
+    Отметку data/.state_ok пишет супервизор (keepalive.py) после каждого
+    успешного сохранения. Если она старая — значит связь с репозиторием
+    потеряна, и новые карточки публиковать нельзя: они не попадут в
+    сохранённое состояние и останутся без итога. Пока отметки нет вовсе
+    (локальный запуск, тесты) — не мешаем.
+    """
+    path = config.DATA_DIR / ".state_ok"
+    if not path.exists():
+        return 0.0
+    try:
+        return max(0.0, (time.time() - float(path.read_text().strip())) / 60.0)
+    except Exception:
+        return 0.0
 
 
 def _log_skip(key: str, msg: str) -> None:
@@ -4104,6 +4178,47 @@ async def cmd_cards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Открытых карточек: {n}" + (f"\n{keys}" if keys else ""))
 
 
+def _apply_repair(app: Application) -> None:
+    """Догнать карточки, которые вышли в канал, но не попали в сохранённое состояние.
+
+    Такое случилось 30.12: прогон 03:15–03:40 UTC не мог сохранить состояние,
+    три карточки остались в канале без итога и вне статистики. Их посты уже не
+    найти (id не сохранились), поэтому итог придёт отдельным сообщением
+    (см. _post_orphan_itog), а сама карточка попадёт в статистику как обычная.
+
+    Список лежит в data/repair.json: [{"key": ..., "meta": {...}, "ts": ...}].
+    Файл одноразовый: после переноса в состояние он удаляется.
+    """
+    path = config.DATA_DIR / "repair.json"
+    if not path.exists():
+        return
+    state: BotState = app.bot_data.get("state")
+    if state is None:
+        return
+    try:
+        rows = _load_json(path, []) or []
+    except Exception as e:
+        log.warning("repair.json не читается: %s", e)
+        return
+    added = 0
+    for row in rows:
+        key = str(row.get("key") or "").strip()
+        meta = row.get("meta") or {}
+        if not key or not meta or key in state.cards:
+            continue
+        state.add_card(key, meta, [])
+        if row.get("ts"):
+            state.cards[key]["ts"] = float(row["ts"])
+        added += 1
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    if added:
+        _note(f"восстановление: добавлено карточек без поста {added}")
+        log.info("восстановление: добавил карточек %d", added)
+
+
 async def _guarded_scan(context) -> None:
     """Скан под сторожем: зависший сетевой запрос не должен навсегда останавливать бота."""
     app: Application = context.application
@@ -4126,6 +4241,10 @@ async def _post_init(app: Application) -> None:
         timeout=aiohttp.ClientTimeout(total=25, sock_connect=8))
     _note("post_init: старт")
     app.bot_data["state"] = BotState()
+    try:
+        _apply_repair(app)          # карточки, потерянные при обрыве сохранения
+    except Exception:
+        log.exception("восстановление карточек")
     app.bot_data["khl"] = KhlClient(app.bot_data["http"])
     app.bot_data["max"] = (
         MaxPublisher(config.MAX_TOKEN, config.MAX_CHAT_IDS, app.bot_data["http"])

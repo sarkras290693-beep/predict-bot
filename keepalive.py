@@ -54,6 +54,20 @@ def branch() -> str:
     return r.stdout.strip() or "main"
 
 
+def _mark_ok() -> None:
+    """Отметка «состояние только что уехало в репозиторий».
+
+    По ней бот понимает, можно ли публиковать новые карточки: если отметка
+    старая, значит сохранение не идёт, и публиковать нельзя — иначе карточка
+    выйдет в канал, не попадёт в сохранённое состояние и останется без итога
+    (так и случилось 30.12: три карточки в 06:2x МСК до сих пор без расчёта).
+    """
+    try:
+        (ROOT / "data" / ".state_ok").write_text(str(int(time.time())), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def restore() -> None:
     """Подтянуть сохранённое состояние из репозитория."""
     if LOCAL_ONLY:
@@ -135,6 +149,7 @@ def save() -> bool:
     for attempt in range(1, 4):
         if run("push", "-q", "origin", f"HEAD:{br}", label=f"git push (попытка {attempt})"):
             print(f"[state] сохранено, попытка {attempt}", flush=True)
+            _mark_ok()
             return True
         # кто-то успел запушить между нашими шагами — снова выравниваем базу
         align()
@@ -150,6 +165,9 @@ MAX_SAVE_STALL = int(os.environ.get("MAX_SAVE_STALL", "1500"))   # 25 минут
 
 def main() -> None:
     restore()
+    # состояние только что получено из репозитория — публиковать можно сразу,
+    # не дожидаясь первого сохранения
+    _mark_ok()
     deadline = time.time() + MAX_RUNTIME
     last_save = time.time()
     last_ok = time.time()          # когда состояние последний раз реально уехало
