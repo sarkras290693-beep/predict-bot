@@ -2912,9 +2912,29 @@ def _channel_allowed(state: "BotState", meta: Optional[dict]) -> bool:
     grade = (meta or {}).get("grade") or "C"
     hour = _published_last_hour(state)
     day = _published_today(state)
+    if hour >= config.CHANNEL_MAX_PER_HOUR:
+        return False
+    if day >= config.CHANNEL_MAX_PER_DAY:
+        return False
+    # планка растёт по мере расхода дневного бюджета — см. CHANNEL_P_TIERS
+    p_meta = float((meta or {}).get("p") or 0.0)
+    if p_meta and p_meta < _channel_floor(state):
+        return False
     if grade == "C":
-        return hour < min(4, config.CHANNEL_MAX_PER_HOUR) and day < config.CHANNEL_MAX_PER_DAY
-    return hour < config.CHANNEL_MAX_PER_HOUR and day < config.CHANNEL_MAX_PER_DAY
+        return hour < min(4, config.CHANNEL_MAX_PER_HOUR)
+    return True
+
+
+def _channel_floor(state: "BotState") -> float:
+    """Минимальная вероятность для канала: чем меньше осталось бюджета, тем выше."""
+    base = float(getattr(config, "PUBLISH_MIN_P", 0.0) or 0.0)
+    cap = max(1, int(getattr(config, "CHANNEL_MAX_PER_DAY", 60) or 60))
+    share = _published_today(state) / cap
+    extra = 0.0
+    for upto, add in (getattr(config, "CHANNEL_P_TIERS", ()) or ()):
+        if share >= float(upto):
+            extra = float(add)
+    return base + extra
 
 
 def _bump_published(state: BotState) -> None:
@@ -2972,6 +2992,11 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
             card_word = "карточке" if q[0] % 10 == 1 and q[0] % 100 != 11 else "карточках"
             meta["review_note"] = (f"{ru} в проверке · ROI {roi}% "
                                    f"на {q[0]} {card_word} — берём осторожно")
+    # Рынки, выключенные насовсем (см. SKIP_MARKETS в config.py).
+    banned = getattr(config, "SKIP_MARKETS", set()) or set()
+    if banned and (sport, str(meta.get("market") or "")) in banned:
+        _log_skip(key, f"рынок выключен ({sport} · {meta.get('market')}): пропуск {what} · {key}")
+        return False
     if not meta.get("p") or float(meta.get("p") or 0.0) <= 0.02:
         _log_skip(key, f"нечего ставить (нет рынка в диапазоне): пропуск {what} · {key}")
         return False

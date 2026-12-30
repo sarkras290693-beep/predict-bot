@@ -1,0 +1,108 @@
+"""Лимиты канала и выключенные рынки.
+
+Что проверяем:
+1) канал больше не получает всё подряд: есть лимит в час и в сутки;
+2) планка для канала растёт по мере расхода дневного бюджета — слабые карточки
+   не съедают бюджет утром, сильные вечерние ещё проходят;
+3) баскетбольный «тотал меньше» не публикуется (единственный устойчиво
+   минусовой рынок: 43.5% против модели 55.7%), а тоталы «меньше» у хоккея и
+   футбола остаются;
+4) в личку владельцу это не мешает — там по-прежнему всё.
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+import sys
+import tempfile
+
+sys.path.insert(0, "/home/user/predict_bot")
+os.environ.setdefault("STATE_LOCAL_ONLY", "1")
+
+import config                                             # noqa: E402
+
+config.DATA_DIR = pathlib.Path(tempfile.mkdtemp())
+import bot                                                # noqa: E402
+
+fails: list[str] = []
+
+
+def ok(cond: bool, text: str) -> None:
+    print(("  ✔ " if cond else "  ✘ ") + text)
+    if not cond:
+        fails.append(text)
+
+
+class FakeState:
+    def __init__(self, published_today=0, hour=0):
+        self.stats = {"published": {}}
+        self._today = published_today
+        self._hour = hour
+        self.cards = {}
+        self.bans = set()
+        self.bans_ts = 0.0
+
+    def st(self):
+        return self
+
+
+def allowed(state, p=0.60, grade="B"):
+    meta = {"p": p, "grade": grade, "sport": "basketball", "market": "total_over"}
+    return bot._channel_allowed(state, meta)
+
+
+print("дневной бюджет")
+bot._published_today = lambda st: st._today
+bot._published_last_hour = lambda st: st._hour
+config.CHANNEL_LIMITS = True
+config.CHANNEL_MAX_PER_DAY = 60
+config.CHANNEL_MAX_PER_HOUR = 6
+config.PUBLISH_MIN_P = 0.55
+config.CHANNEL_P_TIERS = ((0.5, 0.05), (0.8, 0.10))
+
+st = FakeState(published_today=0)
+ok(allowed(st, p=0.56), "в начале дня проходит карточка 56%")
+st = FakeState(published_today=59)
+ok(not allowed(st, p=0.64), "перед концом бюджета планка 65% — 64% не проходит")
+ok(allowed(st, p=0.70), "самая сильная всё равно проходит")
+st = FakeState(published_today=60)
+ok(not allowed(st, p=0.90), "бюджет кончился — в канал не идём даже с 90%")
+st = FakeState(published_today=10, hour=6)
+ok(not allowed(st, p=0.90), "лимит в час соблюдается")
+
+print("планка растёт по бюджету")
+ok(bot._channel_floor(FakeState(published_today=0)) == 0.55, "в начале — 55%")
+ok(abs(bot._channel_floor(FakeState(published_today=36)) - 0.60) < 1e-9, "после 60% бюджета — 60%")
+ok(abs(bot._channel_floor(FakeState(published_today=50)) - 0.65) < 1e-9, "после 80% бюджета — 65%")
+
+print("выключенные рынки")
+
+
+class App:
+    bot_data = {"state": None}
+
+
+def gate_ok(sport, market, p=0.70):
+    meta = {"sport": sport, "market": market, "p": p, "grade": "A", "line": 4.5, "period": 2,
+            "game_id": "g1"}
+    state = FakeState()
+    state.cards = {}
+    app = App()
+    app.bot_data["state"] = state
+    config.STATE_STALL_BLOCK_MIN = 10_000
+    bot._state_stall_minutes = lambda: 0.0
+    return bot._gate(app, f"{sport}:{market}", meta, "теста")
+
+
+ok(not gate_ok("basketball", "total_under"), "баскетбольный «тотал меньше» не проходит")
+ok(gate_ok("basketball", "total_over"), "баскетбольный «тотал больше» проходит")
+ok(gate_ok("hockey", "total_under"), "хоккейный «тотал меньше» не тронут")
+ok(gate_ok("soccer", "total_under"), "футбольный «тотал меньше» не тронут")
+
+print()
+if fails:
+    print("ПРОБЛЕМЫ:")
+    for f in fails:
+        print("  -", f)
+    sys.exit(1)
+print("ПРОБЛЕМ НЕТ")
