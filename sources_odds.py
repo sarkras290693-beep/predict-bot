@@ -319,10 +319,34 @@ async def match_markets(session: aiohttp.ClientSession, sport: str, league_ru: s
             if m.get("period") in allowed and str(m.get("matchupId")) == mid]
 
 
+_SETUP_TTL = 45.0
+_SETUP_CACHE: dict[tuple, tuple[float, object, list, int]] = {}
+
+
+def _setup_remember(key: tuple, now: float, target, markets: list, pnum: int) -> None:
+    """Запомнить результат поиска рынков (не дольше TTL)."""
+    if not markets:
+        return
+    _SETUP_CACHE[key] = (now, target, markets, pnum)
+    if len(_SETUP_CACHE) > 300:
+        for k in list(_SETUP_CACHE)[:150]:
+            _SETUP_CACHE.pop(k, None)
+
+
 async def _setup_markets(session: aiohttp.ClientSession, sport: str, league_ru: str,
                          home: str, away: str, period: Optional[int],
                          live: bool) -> tuple[Optional[dict], list[dict], int]:
-    """Найти матч Pinnacle и его живые/предматчевые рынки. Общая часть поиска цены."""
+    """Найти матч Pinnacle и его живые/предматчевые рынки. Общая часть поиска цены.
+
+    Результат кэшируется на 45 секунд: за один отрезок бот спрашивает рынок
+    дважды (какие линии есть — и цену по выбранной линии). Без кэша это двойная
+    нагрузка на гостевой API, а он на частые запросы отвечает 401.
+    """
+    key = (sport, str(league_ru), str(home), str(away), bool(live))
+    now = time.time()
+    hit = _SETUP_CACHE.get(key)
+    if hit and now - hit[0] < _SETUP_TTL:
+        return hit[1], hit[2], hit[3]
     hints = [h for h in LEAGUE_HINTS.get(league_ru, []) if h]
     if not hints:
         return None, [], 0
@@ -363,10 +387,12 @@ async def _setup_markets(session: aiohttp.ClientSession, sport: str, league_ru: 
             markets, target = got, cand
             break
     if not markets:
+        _setup_remember(key, now, None, [], pnum)
         return None, [], pnum
     mid = str(target["id"])
     markets = [m for m in markets
                if m.get("matchupId") is None or str(m.get("matchupId")) == mid]
+    _setup_remember(key, now, target, markets, pnum)
     return target, markets, pnum
 
 
