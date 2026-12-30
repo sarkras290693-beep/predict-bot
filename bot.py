@@ -4175,7 +4175,10 @@ async def prematch_scan(app: Application) -> None:
         if m.get("prematch"):
             gid = str(m.get("game_id"))
             per_game[gid] = per_game.get(gid, 0) + 1
-    MAX_PER_GAME = 2
+    # один матч — одна предматчевая карточка. Раньше было 2, и по одному матчу
+    # выходили «победа гостей» и «фора -0.5 на гостей» — по сути одна и та же
+    # ставка двумя постами (правило владельца: дублей быть не должно).
+    MAX_PER_GAME = 1
     used_family: dict[str, set[str]] = {}
 
     def _family(pk) -> str:
