@@ -1600,15 +1600,21 @@ def _short_text(meta: dict) -> str:
         lines.append(when)
     variants = meta.get("variants") or []
     if len(variants) >= 2:
+        real = float(meta.get("market_price") or 0.0)     # цена Pinnacle на ставку
         lines.append("")
-        lines.append("📊 *ВАРИАНТЫ* (по модели, кф от "
+        lines.append("📊 *ВАРИАНТЫ* (расчёт по модели, берём от "
                      f"{float(config.MIN_ODDS):.2f})")
         for v in variants[:4]:
             vp = float(v.get("p") or 0.0)
             vo = float(v.get("odds") or 0.0)
-            tail = f" · кф {vo:.2f}" if vo else ""
+            # Цифра в списке — всегда РАСЧЁТ модели, а не котировка конторы.
+            # Так и подписываем, чтобы никто не принял 1.69 за реальную цену
+            # (правило владельца: никаких выдуманных кэфов).
+            tail = f" · по модели от {vo:.2f}" if vo else ""
             if vo and vo < float(config.MIN_ODDS) - 1e-9:
                 tail += " — не ставим"
+            if v.get("pick") and real > 0:
+                tail += f" (в конторе {real:.2f})"
             lines.append(f"├ {v.get('label')} — {vp * 100:.0f}%{tail}"
                          + (" ✅" if v.get("pick") else ""))
     lines.append(f"🎯 БЕРЁМ: {_short_bet(meta)}")
