@@ -682,6 +682,8 @@ def _segment_mark(state: "BotState", game_id, period) -> None:
 
 def _segment_mark_meta(state: "BotState", meta: Optional[dict]) -> None:
     meta = meta or {}
+    if meta.get("prematch") or meta.get("pre"):
+        return            # прематч живёт по своим правилам — отрезков там нет
     _segment_mark(state, meta.get("game_id"), meta.get("period"))
 
 
@@ -1739,7 +1741,9 @@ def _short_text(meta: dict) -> str:
     h, a = meta.get("h"), meta.get("a")
     score = f"{h}:{a}" if h is not None and a is not None else "—"
     league = (meta.get("league_ru") or "").strip()
-    seg = (meta.get("segment") or "").strip()
+    # отрезок обязателен: без него две карточки одного матча (1-й и 2-й тайм)
+    # выглядели в канале одинаково, и было не понять, на что ставка
+    seg = (meta.get("segment") or meta.get("period_label") or "").strip()
     clock = (meta.get("clock") or "").strip()
     when = " · ".join(x for x in (league, seg,
                                   clock if _clock_is_time(clock) else "") if x)
@@ -3575,7 +3579,8 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
     # Единая точка: если на этот отрезок ставка уже вышла — вторую не даём.
     # Проверка стоит здесь, а не только в обработчиках, чтобы никакой путь
     # публикации не мог поменять ставку внутри четверти/периода/тайма/сета.
-    if _segment_closed(state, (meta or {}).get("game_id"), (meta or {}).get("period")):
+    if not (meta or {}).get("prematch") and _segment_closed(
+            state, (meta or {}).get("game_id"), (meta or {}).get("period")):
         _log_skip(key, f"на этот отрезок ставка уже вышла — ставку не меняем · {key}")
         return False
     price = await _apply_market(app, meta)
