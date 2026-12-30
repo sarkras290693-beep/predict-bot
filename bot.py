@@ -36,6 +36,7 @@ import health
 import settler
 import sources_tennis
 import sources_euroleague
+import xbet
 import sources_odds
 import prematch
 import signals
@@ -548,6 +549,14 @@ def _sig(meta: dict) -> str:
 
 
 _MKT_LINES_CACHE: dict[tuple, tuple[float, list[float]]] = {}
+_MKT_PRICES_CACHE: dict[tuple, dict] = {}
+
+
+def _market_ref_prices(game_id, period) -> dict:
+    """Линии и кэфы Pinnacle на этот отрезок — ориентир для сверки с 1xBet."""
+    if not game_id:
+        return {}
+    return _MKT_PRICES_CACHE.get((str(game_id), int(period or 0), "total")) or {}
 
 
 async def _market_line_list(app: Application, g: Game, period: int,
@@ -568,13 +577,19 @@ async def _market_line_list(app: Application, g: Game, period: int,
     if hit and now - hit[0] < 60.0:
         return hit[1]
     lines: list[float] = []
+    prices: dict = {}
     try:
         got = await sources_odds.find_lines(http, g.sport, g.league_ru or g.league,
                                            g.home, g.away, int(period), kind, live=True)
         lines = sorted(float(k) for k in got)
+        prices = {float(k): dict(v) for k, v in got.items()}
     except Exception as e:
         log.debug("линии конторы %s: %s", g.id, e)
     _MKT_LINES_CACHE[key] = (now, lines)
+    _MKT_PRICES_CACHE[key] = prices
+    if len(_MKT_PRICES_CACHE) > 400:
+        for k in list(_MKT_PRICES_CACHE)[:200]:
+            _MKT_PRICES_CACHE.pop(k, None)
     if len(_MKT_LINES_CACHE) > 400:
         for k in list(_MKT_LINES_CACHE)[:200]:
             _MKT_LINES_CACHE.pop(k, None)
@@ -3344,6 +3359,22 @@ async def _apply_market(app: Application, meta: dict) -> Optional[float]:
     except Exception as e:
         log.warning("рынок: %s", e)
         return None
+    if not found and live and kind == "total" and getattr(config, "USE_XBET_PRICES", True):
+        # Pinnacle нашу линию не котирует — спрашиваем вторую контору (1xBet),
+        # но только если её цена сходится с Pinnacle по общей линии. Без сверки
+        # не берём: у 1xBet нет названий рынков, можно взять чужой отрезок.
+        ref = _market_ref_prices(meta.get("game_id"), period)
+        if ref:
+            try:
+                second = await xbet.find_price(session, sport, meta.get("home") or "",
+                                              meta.get("away") or "", line, side, ref)
+            except Exception as e:
+                second = None
+                log.debug("1xbet: %s", e)
+            if second:
+                found = second
+                log.info("цена из 1xBet (сверена с Pinnacle): %s %.2f на линии %s",
+                         sport, second["price"], line)
     if not found:
         if live:
             _note_price_miss(sport, period)
