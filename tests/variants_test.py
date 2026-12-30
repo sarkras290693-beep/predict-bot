@@ -200,6 +200,20 @@ ok(bot._gate(FakeApp(), "p:2", dict(base, p=0.56), "хоккея") is True,
 ok(bot._gate(FakeApp(), "p:3", dict(base, p=0.45, prematch=True), "хоккея") is True,
    "прематч порог не задевает")
 
+print("карточка, которую не даём в канал, так и подписана")
+card = ("🧊 Хоккей | 1-й период\n\n🎯 БЕРЁМ: ещё гол до конца 1-го периода\n"
+        "💰 по модели от 1.55 · 65% · 1 500 ₽ → 2 325 ₽")
+weak = bot._inject_market(card, dict(base, market_price=1.26, market_edge=-0.20,
+                                      no_channel=True))
+ok(weak.startswith("⛔"), "первая строка — «НЕ СТАВИМ»")
+ok("кф 1.26" in weak and "по модели от 1.55" not in weak,
+   "в карточке цена конторы, а не расчётная")
+ok("ниже нашего минимума 1.50" in weak, "сказано, почему не ставим")
+good = bot._inject_market(card, dict(base, market_price=1.74, market_edge=0.06))
+ok(not good.startswith("⛔"), "нормальная цена — предупреждения нет")
+ok("кф 1.74 · Pinnacle" in good, "цена конторы на месте")
+ok("2 610 ₽" in good, "выплата пересчитана по цене конторы")
+
 print()
 if FAIL:
     print("ПРОБЛЕМЫ:")

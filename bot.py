@@ -3273,6 +3273,20 @@ def _inject_market(text: str, meta: dict) -> str:
     if not extra or "📉 по модели выгодно" in text:
         return text
     price = float((meta or {}).get("market_price") or 0.0)
+    edge = (meta or {}).get("market_edge")
+    # Карточка есть, а в канал не идёт — значит контора даёт плохую цену. Надо
+    # писать это прямо в посте: иначе владелец видит пост в личке и не понимает,
+    # почему подписчики его не получили (30.12: КХЛ Адмирал — Сибирь, в конторе
+    # 1.26 против расчётных 1.55).
+    warn = ""
+    if price > 0 and price < float(config.MIN_ODDS) - 1e-9:
+        warn = (f"⛔ *НЕ СТАВИМ:* в конторе кф {price:.2f}, ниже нашего минимума "
+                f"{float(config.MIN_ODDS):.2f}\n")
+    elif price > 0 and edge is not None and float(edge) < float(config.MARKET_MIN_EDGE):
+        warn = (f"⛔ *НЕ СТАВИМ:* в конторе кф {price:.2f}, запас "
+                f"{float(edge) * 100:+.0f}% — цена хуже расчётной\n")
+    if warn and not text.startswith("⛔"):
+        text = warn + "\n" + text
     stake = float((meta or {}).get("stake") or config.STAKE_RUB)
     lines = text.split("\n")
     for i, ln in enumerate(lines):
