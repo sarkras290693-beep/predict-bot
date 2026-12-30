@@ -1,0 +1,35 @@
+name: watchdog
+
+# Внешний сторож: раз в 10 минут смотрит «пульс» бота (data/health.json).
+# Если бот встал — снимает зависший прогон, поднимает новый и пишет владельцу
+# в личку. Если бот жив, но самопроверка нашла ошибки — пересылает их.
+# Ничего не публикует в каналы, состояние бота не трогает.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Проверить пульс
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          OWNER_CHAT_ID: ${{ secrets.OWNER_CHAT_ID }}
+        run: python3 watchdog.py

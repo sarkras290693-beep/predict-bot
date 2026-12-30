@@ -32,6 +32,7 @@ from telegram.ext import (Application, CommandHandler, ContextTypes,
 
 import config
 import fixtures
+import health
 import settler
 import sources_tennis
 import sources_euroleague
@@ -3597,6 +3598,13 @@ async def scan(app: Application) -> None:
                     await handle_soccer(app, g)
             except Exception:
                 log.exception("handle %s", g.id)
+
+        # самопроверка: снять показатели здоровья и, если что-то не так — сказать
+        # владельцу в личку (не чаще раза в 45 минут). Никогда не роняет скан.
+        try:
+            await health.beat_and_report(app, state)
+        except Exception:
+            log.exception("health")
 
 
 # ---------------------------------------------------------------------------
