@@ -319,32 +319,25 @@ async def match_markets(session: aiohttp.ClientSession, sport: str, league_ru: s
             if m.get("period") in allowed and str(m.get("matchupId")) == mid]
 
 
-async def find_price(session: aiohttp.ClientSession, sport: str, league_ru: str,
-                     home: str, away: str, period: Optional[int],
-                     kind: str, line: Optional[float], side: str,
-                     live: bool = False) -> Optional[dict]:
-    """Цена рынка для нашего рынка. None — если матч или рынок не нашли."""
-    if not config.MARKET_ODDS_ENABLED or sport not in SPORT_IDS:
-        return None
+async def _setup_markets(session: aiohttp.ClientSession, sport: str, league_ru: str,
+                         home: str, away: str, period: Optional[int],
+                         live: bool) -> tuple[Optional[dict], list[dict], int]:
+    """Найти матч Pinnacle и его живые/предматчевые рынки. Общая часть поиска цены."""
     hints = [h for h in LEAGUE_HINTS.get(league_ru, []) if h]
     if not hints:
-        return None
+        return None, [], 0
     try:
         leagues = await _leagues(session, sport)
     except Exception:
-        return None
-    picked = _pick_league(leagues, hints)      # настоящая лига, не «угловые»
+        return None, [], 0
+    picked = _pick_league(leagues, hints)
     league_id = picked.get("id") if picked else None
     if not league_id:
-        return None
+        return None, [], 0
     try:
         matchups = await _matchups(session, league_id)
     except Exception:
-        return None
-    # У одного матча Pinnacle держит несколько записей: сам матч (type=matchup)
-    # и «спецрынки» на него. Раньше брали первую попавшуюся — часто это был
-    # спецрынок без живых цен. Теперь порядок: настоящий матч, потом живая
-    # версия, потом остальное.
+        return None, [], 0
     found: list[dict] = []
     for m in matchups:
         h, a = _participants(m)
@@ -354,7 +347,7 @@ async def find_price(session: aiohttp.ClientSession, sport: str, league_ru: str,
                 (_team_match(home, a) and _team_match(away, h))):
             found.append(m)
     if not found:
-        return None
+        return None, [], 0
     found.sort(key=lambda m: (0 if str(m.get("type")) == "matchup" else 1,
                               0 if bool((m.get("parent") or {}).get("isLive")) == live else 1))
     pnum = 0 if period in (None, 0) else int(period)
@@ -370,11 +363,60 @@ async def find_price(session: aiohttp.ClientSession, sport: str, league_ru: str,
             markets, target = got, cand
             break
     if not markets:
-        return None
+        return None, [], pnum
     mid = str(target["id"])
-    # в живом фиде поля matchupId нет — фильтруем по нему только если он есть
     markets = [m for m in markets
                if m.get("matchupId") is None or str(m.get("matchupId")) == mid]
+    return target, markets, pnum
+
+
+async def find_lines(session: aiohttp.ClientSession, sport: str, league_ru: str,
+                     home: str, away: str, period: Optional[int],
+                     kind: str, live: bool = False) -> dict[float, dict[str, float]]:
+    """Все линии рынка, которые реально есть в конторе: {линия: {'over': кф, 'under': кф}}.
+
+    Зачем: наша модель называет линию, например, 50.5, а в конторе на этот отрезок
+    стоят 47.5 и 49.5. Раньше цена не находилась и карточка уходила с расчётным
+    кэфом («по модели от 1.55»). Теперь бот сначала смотрит, какие линии есть,
+    и ставит на ту, которая есть у конторы — то есть на реальный кэф.
+    """
+    if not config.MARKET_ODDS_ENABLED or sport not in SPORT_IDS:
+        return {}
+    target, markets, pnum = await _setup_markets(session, sport, league_ru, home, away,
+                                                 period, live)
+    if not markets:
+        return {}
+    allowed = _main_periods(sport, pnum)
+    out: dict[float, dict[str, float]] = {}
+    for mk in markets:
+        if mk.get("period") not in allowed:
+            continue
+        if str(mk.get("type") or "") != kind:
+            continue
+        for pr in mk.get("prices") or []:
+            pts = pr.get("points")
+            if pts is None:
+                continue
+            dec = american_to_decimal(pr.get("price"))
+            if not dec:
+                continue
+            line = round(float(pts), 1)
+            side = str(pr.get("designation") or "")
+            out.setdefault(line, {})[side] = dec
+    return out
+
+
+async def find_price(session: aiohttp.ClientSession, sport: str, league_ru: str,
+                     home: str, away: str, period: Optional[int],
+                     kind: str, line: Optional[float], side: str,
+                     live: bool = False) -> Optional[dict]:
+    """Цена рынка для нашего рынка. None — если матч или рынок не нашли."""
+    if not config.MARKET_ODDS_ENABLED or sport not in SPORT_IDS:
+        return None
+    target, markets, pnum = await _setup_markets(session, sport, league_ru, home, away,
+                                                 period, live)
+    if not markets:
+        return None
     allowed = _main_periods(sport, pnum)
     for mk in markets:
         if mk.get("period") not in allowed:

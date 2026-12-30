@@ -547,6 +547,40 @@ def _sig(meta: dict) -> str:
     return f"{home}|{away}|p{meta.get('period')}|{meta.get('market')}|{meta.get('line')}"
 
 
+_MKT_LINES_CACHE: dict[tuple, tuple[float, list[float]]] = {}
+
+
+async def _market_line_list(app: Application, g: Game, period: int,
+                            kind: str = "total") -> list[float]:
+    """Линии тотала, которые реально есть в конторе на этот отрезок (кэш 60 с).
+
+    Пустой список — либо матч не нашли, либо рынка нет: тогда работает как раньше
+    (расчётная линия и подпись «по модели от»).
+    """
+    if not getattr(config, "SNAP_TO_MARKET_LINES", True):
+        return []
+    http = app.bot_data.get("http")
+    if http is None:
+        return []
+    key = (str(g.id), int(period), kind)
+    now = time.time()
+    hit = _MKT_LINES_CACHE.get(key)
+    if hit and now - hit[0] < 60.0:
+        return hit[1]
+    lines: list[float] = []
+    try:
+        got = await sources_odds.find_lines(http, g.sport, g.league_ru or g.league,
+                                           g.home, g.away, int(period), kind, live=True)
+        lines = sorted(float(k) for k in got)
+    except Exception as e:
+        log.debug("линии конторы %s: %s", g.id, e)
+    _MKT_LINES_CACHE[key] = (now, lines)
+    if len(_MKT_LINES_CACHE) > 400:
+        for k in list(_MKT_LINES_CACHE)[:200]:
+            _MKT_LINES_CACHE.pop(k, None)
+    return lines
+
+
 def _seg_key_of(game_id, period) -> str:
     return f"seg:{game_id}:{period}"
 
@@ -1294,7 +1328,9 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
                      tilt: signals.Tilt, scored: float = 0.0,
                      meta_factory=None, mb: Optional[dict] = None,
                      step: Optional[float] = None,
-                     preserve_market: bool = False) -> tuple[list[dict], dict, str]:
+                     preserve_market: bool = False,
+                     market_lines: Optional[list[float]] = None
+                     ) -> tuple[list[dict], dict, str]:
     """Пересчитывает линии под сигналы и контору, ставит оценку отбора (A/B/C).
 
     Правило по кэфу: всё, что ниже MIN_ODDS (1.50), не берём — ни в главной ставке,
@@ -1314,6 +1350,13 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
         mean = max(0.0, scored + max(0.0, mean - scored) * tilt.k)
 
     legs = (_under_legs if under else _ladder)(mean, sd, step, config.STAKE_RUB, discrete)
+    if market_lines:
+        # ставим ровно на те линии, которые есть в конторе — тогда в карточке
+        # будет её цена, а не расчётная
+        snapped = _ladder_from_lines(market_lines, mean, sd, config.STAKE_RUB,
+                                     discrete=discrete, under=under)
+        if snapped:
+            legs = snapped
     # линия ниже уже набранного = ставка выиграна заранее (или проиграна).
     # Такие варианты выбрасываем: подписчику нельзя давать пустышку.
     legs = [l for l in legs if float(l.get("line") or 0) > float(scored or 0)]
@@ -1328,6 +1371,8 @@ def _apply_selection(f, sport: str, legs: list[dict], pick_meta: dict,
     p_adj = 0.0
     if not under and pick_meta and float(pick_meta.get("p") or 0) > 0.02:
         cand_line = float(pick_meta.get("line") or 0)
+        if market_lines and not any(abs(cand_line - float(x)) < 0.05 for x in market_lines):
+            cand_line = 0.0      # нашей линии в конторе нет — берём её линию ниже
         cand_p = (min(0.95, max(0.03, _prob_under(cand_line, mean, sd, discrete))) if under
                   else min(0.95, max(0.03, _prob_over(cand_line, mean, sd, discrete))))
         if (1.0 / cand_p) >= MIN_ODDS - 1e-9 and (preserve_market
@@ -1901,6 +1946,35 @@ def _ladder(mean: float, sd: float, step: float, stake: int,
     return _legs_by_prob(mean, sd, step, stake, specs, discrete=discrete)
 
 
+def _ladder_from_lines(lines: list[float], mean: float, sd: float, stake: int,
+                       discrete: bool = False, under: bool = False) -> list[dict]:
+    """Лестница ровно по тем линиям, которые есть в конторе.
+
+    Зачем: модель называет линию 50.5, а у конторы на этот отрезок стоят 47.5 и
+    49.5. Цена не находилась, и карточка уходила с расчётным кэфом («по модели
+    от 1.55») — то есть с цифрой, которой в конторе нет. Теперь вероятности
+    считаются для линий конторы, и ставка встаёт на реальную цену.
+    """
+    out: list[dict] = []
+    seen: set[float] = set()
+    for raw in sorted({round(float(x), 1) for x in lines if x is not None}):
+        if raw <= 0 or raw in seen:
+            continue
+        seen.add(raw)
+        p = (_prob_under(raw, mean, sd, discrete) if under
+             else _prob_over(raw, mean, sd, discrete))
+        p = min(0.95, max(0.03, p))
+        odds = 1.0 / p
+        if odds < MIN_ODDS - 1e-9 or p < 0.28:
+            continue
+        name = ("🟢 надёжный" if p >= 0.60 else "🟡 средний" if p >= 0.52
+                else "🟠 пожирнее" if p >= 0.45 else "🔴 риск")
+        out.append({"key": f"mkt{raw}", "name": name, "line": raw, "p": p,
+                    "odds": odds, "payout": stake * odds,
+                    "profit": stake * (odds - 1.0), "stake": stake})
+    return out
+
+
 def _ladder_block(legs: list[dict], main_line: Optional[float] = None,
                   title: str = "тотал отрезка", under: bool = False) -> list[str]:
     """Блок «варианты на сумму» — три линии с вероятностью, кф и выплатой."""
@@ -2024,7 +2098,8 @@ def _clock_is_time(clock: str) -> bool:
 def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
                         periods: dict[int, tuple[int, int]],
                         tilt: signals.Tilt = None, mb: Optional[dict] = None,
-                        parts: int = 3) -> str:
+                        parts: int = 3,
+                        market_lines: Optional[list[float]] = None) -> str:
     nom = _period_nom(period, "hockey")
     na, prep, gen = _period_forms(period, "hockey")
     gp = periods.get(period, (0, 0))
@@ -2107,6 +2182,12 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
         pick, p_pick, short, pick_meta, shrunk, "hockey", already_shrunk=True)
     lines += _pick_block(pick, p_pick, short, alts, pick_meta)
     legs = _ladder(_seg_mean(f, "hockey"), _total_sd(f, "hockey"), 0.5, config.STAKE_RUB, True)
+    if market_lines:
+        snapped = _ladder_from_lines(market_lines, _seg_mean(f, "hockey"),
+                                     _total_sd(f, "hockey"), config.STAKE_RUB,
+                                     discrete=True)
+        if snapped:
+            legs = snapped
     legs = _reodds([dict(l, p=_shrink(float(l["p"]), "hockey")) for l in legs],
                    config.STAKE_RUB)
     if pick_meta:
@@ -2183,7 +2264,8 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
 
 def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
                      update: bool = False, tilt: signals.Tilt = None,
-                     mb: Optional[dict] = None) -> str:
+                     mb: Optional[dict] = None,
+                     market_lines: Optional[list[float]] = None) -> str:
     nom = _period_nom(period, "basketball", periods)
     na, prep, gen = _period_forms(period, "basketball", periods)
     subs = []
@@ -2242,6 +2324,7 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
     ps_now = (g.ref.get("period_scores") or {}).get(period) or (0, 0)
     legs, pick_meta, grade = _apply_selection(
         f, "basketball", legs, pick_meta, tilt, float(sum(ps_now)), mb=mb, step=1.0,
+        market_lines=market_lines,
         meta_factory=lambda line, p, market="total_over": _mk_meta(
             g, "basketball", period, gen, market, line,
             f"тотал {gen} {'меньше' if market == 'total_under' else 'больше'} {line:.1f}"
@@ -3416,7 +3499,9 @@ async def handle_hockey(app: Application, g: Game) -> None:
         f = _hockey_forecast(app, g, period, elapsed, periods)
         if f:
             mb = _market_bias(g, f, "hockey", ctx, 1.0 / 3.0)
-            text, meta = _hockey_period_text(g, f, period, periods, tilt, mb)
+            mlines = await _market_line_list(app, g, period)
+            text, meta = _hockey_period_text(g, f, period, periods, tilt, mb,
+                                             market_lines=mlines)
             await _post_or_skip(app, f"{g.id}:p{period}", text, meta, "хоккея")
         state.goals_seen[(g.id, period)] = goals_in_period
         return
@@ -3463,8 +3548,9 @@ async def handle_basketball(app: Application, g: Game) -> None:
         ctx = await _match_ctx(app, g)
         tilt = await _tilt_for(app, g, ctx)
         mb = _market_bias(g, f, "basketball", ctx, 1.0 / max(2, periods))
+        mlines = await _market_line_list(app, g, period)      # линии конторы
         text, meta = _basketball_text(g, f, period, periods, update=update,
-                                      tilt=tilt, mb=mb)
+                                      tilt=tilt, mb=mb, market_lines=mlines)
         return await _post_or_skip(app, key, text, meta, "баскетбола")
 
     # 1) вход в период -> прогноз
