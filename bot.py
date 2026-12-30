@@ -865,7 +865,7 @@ def _corners_card(g: Game, cf: dict, tilt: signals.Tilt) -> tuple[str, dict]:
     lines = _head("🚩", g.league_ru or g.league, "угловые", f"{minute:.0f}'", score, subs)
     alts = [(f"тотал угловых больше {lg2['line']:.1f}", lg2["p"], "угловые")
             for lg2 in legs if abs(lg2["line"] - line) > 1e-6]
-    lines += _pick_block(f"тотал угловых больше {line:.1f}", p_sel, f"ТУ {line:.1f}", alts)
+    lines += _pick_block(f"тотал угловых больше {line:.1f}", p_sel, f"ТУ {line:.1f}", alts, meta)
     lines += _ladder_block(legs, line, title="тотал угловых")
     lines += _calc_block(_selection_line(meta) + [
         f"Ждём всего угловых: {exp:.1f} (уже {cf['so_far']:.0f} + ~{exp - cf['so_far']:.1f})",
@@ -1598,6 +1598,19 @@ def _short_text(meta: dict) -> str:
     lines = [f"{icon} *{home} {score} {away}*".replace("  ", " ").strip()]
     if when:
         lines.append(when)
+    variants = meta.get("variants") or []
+    if len(variants) >= 2:
+        lines.append("")
+        lines.append("📊 *ВАРИАНТЫ* (по модели, кф от "
+                     f"{float(config.MIN_ODDS):.2f})")
+        for v in variants[:4]:
+            vp = float(v.get("p") or 0.0)
+            vo = float(v.get("odds") or 0.0)
+            tail = f" · кф {vo:.2f}" if vo else ""
+            if vo and vo < float(config.MIN_ODDS) - 1e-9:
+                tail += " — не ставим"
+            lines.append(f"├ {v.get('label')} — {vp * 100:.0f}%{tail}"
+                         + (" ✅" if v.get("pick") else ""))
     lines.append(f"🎯 БЕРЁМ: {_short_bet(meta)}")
     if odds:
         word = "кф" if price > 0 else "по модели от"
@@ -1865,8 +1878,36 @@ def _ladder_block(legs: list[dict], main_line: Optional[float] = None,
 
 
 def _pick_block(pick: str, p: float, short: str,
-                alts: list[tuple[str, float, str]]) -> list[str]:
-    alts = [a for a in (alts or []) if a[1] > 0.02 and 1.0 / a[1] >= MIN_ODDS - 1e-9]
+                alts: list[tuple[str, float, str]],
+                meta: Optional[dict] = None) -> list[str]:
+    """Блок «БЕРЁМ» + список вариантов, из которых выбирали.
+
+    Владелец 30.12 попросил показывать в посте все варианты с процентами, чтобы
+    подписчик видел, из чего выбирали, а не одну строчку. Список кладём в мету
+    (meta["variants"]) — из неё его рисует короткая карточка для канала.
+    """
+    raw_alts = list(alts or [])
+    if meta is not None:
+        rows = []
+        if pick:
+            sh = (str(short) if short else "").strip()
+            rows.append((sh if len(sh) >= 10 else pick, float(p), True))
+        for a in raw_alts:
+            try:
+                label = str(a[0])
+                sh = (str(a[2]) if len(a) > 2 and a[2] else "").strip()
+                # короткая метка («ИТБ Seattle Kraken 0.5») читается лучше полной
+                # фразы, но совсем короткие («ТБ 1.5») оставляем развёрнутыми
+                rows.append((sh if len(sh) >= 10 else label, float(a[1]), False))
+            except (TypeError, ValueError, IndexError):
+                continue
+        rows.sort(key=lambda x: -x[1])          # сверху самый вероятный
+        meta["variants"] = [{"label": l,
+                             "p": round(max(0.0, min(0.999, pp)), 4),
+                             "pick": bool(sel),
+                             "odds": round(1.0 / pp, 2) if pp > 0.02 else 0.0}
+                            for l, pp, sel in rows if pp > 0.02][:5]
+    alts = [a for a in raw_alts if a[1] > 0.02 and 1.0 / a[1] >= MIN_ODDS - 1e-9]
     if not pick:
         best = sorted(alts, key=lambda x: -x[1])[:2]
         lines = ["", "🎯 *БЕРЁМ: ПРОПУСК*",
@@ -1941,6 +1982,26 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
     ]
     if cands_btts:
         cands.insert(2, cands_btts)
+    # Индивидуальные тоталы команд (просьба владельца 30.12): «ИТБ 0.5 шайбы»
+    # показываем, пока команда в этом периоде ещё не забила — иначе рынок уже
+    # выигран заранее и это пустышка.
+    seg_h, seg_a = (gp or (0, 0))
+    rem_home = max(0.0, float(getattr(f, "home_exp", 0.0)) - seg_h)
+    rem_away = max(0.0, float(getattr(f, "away_exp", 0.0)) - seg_a)
+    if seg_h == 0 and rem_home > 0.01:
+        it_home = 1 - math.exp(-rem_home)
+        cands.append((f"индивидуальный тотал {g.home} больше 0.5 шайбы в {prep}",
+                      it_home, f"ИТБ {g.home} 0.5",
+                      _mk_meta(g, "hockey", period, gen, "it_home_over", 0.5,
+                               f"индивидуальный тотал {g.home} больше 0.5 шайбы в {prep}",
+                               it_home)))
+    if seg_a == 0 and rem_away > 0.01:
+        it_away = 1 - math.exp(-rem_away)
+        cands.append((f"индивидуальный тотал {g.away} больше 0.5 шайбы в {prep}",
+                      it_away, f"ИТБ {g.away} 0.5",
+                      _mk_meta(g, "hockey", period, gen, "it_away_over", 0.5,
+                               f"индивидуальный тотал {g.away} больше 0.5 шайбы в {prep}",
+                               it_away)))
     # вероятности хоккея сжимаем по калибровке: и выбор ставки, и кэфы — от честной p
     hfloor = max(config.MIN_P_CARD, float(config.SPORT_MIN_P.get("hockey", 0.0)))  # 0.36 в режиме покрытия
     shrunk = []
@@ -1955,7 +2016,7 @@ def _hockey_period_text(g: Game, f: SegmentForecast, period: int,
         pick, p_pick, short, pick_meta = _pick([])      # пусто → карточка будет «ПРОПУСК»
     alts = sorted([c for c in shrunk if c[0] != pick and c[1] >= hfloor], key=lambda x: -x[1])
 
-    lines += _pick_block(pick, p_pick, short, alts)
+    lines += _pick_block(pick, p_pick, short, alts, pick_meta)
     legs = _ladder(_seg_mean(f, "hockey"), _total_sd(f, "hockey"), 0.5, config.STAKE_RUB, True)
     legs = _reodds([dict(l, p=_shrink(float(l["p"]), "hockey")) for l in legs],
                    config.STAKE_RUB)
@@ -2015,7 +2076,7 @@ def _hockey_period_goal_text(g: Game, f: SegmentForecast, period: int,
             f"тотал {gen} {'меньше' if market == 'total_under' else 'больше'} {line:.1f}", p))
     pick, short = _sync_pick(pick, short, pick_meta)
     p_pick = float((pick_meta or {}).get("p") or p_pick)
-    lines += _pick_block(pick, p_pick, short, alts)
+    lines += _pick_block(pick, p_pick, short, alts, pick_meta)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
                            under=((pick_meta or {}).get("market") == "total_under"))
     hmean = _seg_mean(f, "hockey")
@@ -2098,7 +2159,7 @@ def _basketball_text(g: Game, f: QuarterForecast, period: int, periods: int,
     if short.startswith(("ТБ", "ТМ")):
         short += " (сумма двух)"
     p_pick = float((pick_meta or {}).get("p") or p_pick)
-    lines += _pick_block(pick, p_pick, short, alts)
+    lines += _pick_block(pick, p_pick, short, alts, pick_meta)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
                            under=((pick_meta or {}).get("market") == "total_under"))
     clock = g.clock or ""
@@ -2173,6 +2234,20 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float,
         cands.append(("забьёт каждая команда", f.p_btts, "ОЗ",
                       _mk_meta(g, "soccer", half, hl, "btts", 0.5,
                                "забьёт каждая команда", f.p_btts)))
+    # Индивидуальные тоталы команд в тайме (просьба владельца 30.12). Пока в
+    # тайме пусто, ожидание на остаток делим между командами по их силе.
+    if not scored_now and f.exp_goals > 0.05 and rem > 0.01:
+        share_h = float(getattr(f, "home_exp", 0.0)) / float(f.exp_goals)
+        share_a = float(getattr(f, "away_exp", 0.0)) / float(f.exp_goals)
+        for team, share, market in ((g.home, share_h, "it_home_over"),
+                                    (g.away, share_a, "it_away_over")):
+            lam = max(0.0, rem * share)
+            if lam <= 0.01:
+                continue
+            p_it = 1 - math.exp(-lam)
+            label = f"индивидуальный тотал {team} больше 0.5 гола в {h_prep} тайме"
+            cands.append((label, p_it, f"ИТБ {team} 0.5",
+                          _mk_meta(g, "soccer", half, hl, market, 0.5, label, p_it)))
     pick, p_pick, short, pick_meta = _pick(cands)
     alts = sorted([c for c in cands if c[0] != pick], key=lambda x: -x[1])
 
@@ -2187,7 +2262,7 @@ def _soccer_half_text(g: Game, f: SegmentForecast, half: int, elapsed: float,
         preserve_market=bool(scored_now))
     pick, short = _sync_pick(pick, short, pick_meta)
     p_pick = float((pick_meta or {}).get("p") or p_pick)
-    lines += _pick_block(pick, p_pick, short, alts)
+    lines += _pick_block(pick, p_pick, short, alts, pick_meta)
     lines += _ladder_block(legs, (pick_meta or {}).get("line"),
                            under=((pick_meta or {}).get("market") == "total_under"))
     smean = _seg_mean(f, "soccer")
@@ -2220,7 +2295,7 @@ def _soccer_goal_text(g: Game, f: SegmentForecast, half: int) -> str:
     score = g.score_str.replace(":", " : ")
     lines = _head("🚨", g.league_ru, f"гол в {h} тайме", "",
                   f"{g.home} {score} {g.away}", [_lead_line(g)])
-    lines += _pick_block(pick, p_pick, short, alts)
+    lines += _pick_block(pick, p_pick, short, alts, pick_meta)
     legs = _ladder(_seg_mean(f, "soccer"), _total_sd(f, "soccer"), 0.5, config.STAKE_RUB)
     if pick_meta:
         pick_meta = dict(pick_meta, legs=legs, stake=config.STAKE_RUB)
@@ -2859,6 +2934,15 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
         _log_skip(key, f"отбор C: пропуск {what} · {key} · "
                        f"{meta.get('signals') or 'нет данных'} · перевес {meta.get('edge')}")
         return False
+    # Минимальный процент: ниже порога не публикуем вообще (решение 30.12).
+    # Карточка с вероятностью 40% может быть выгодной по кэфу, но канал от неё
+    # выглядит лотереей — владелец выбрал «чаще заходит, чем нет».
+    _floor = float(getattr(config, "PUBLISH_MIN_P", 0.0) or 0.0)
+    _p = float(meta.get("p") or 0.0)
+    if _floor and not (meta.get("prematch") or meta.get("pre")) and _p and _p < _floor:
+        _log_skip(key, f"вероятность {_p * 100:.0f}% ниже порога "
+                       f"{_floor * 100:.0f}% — не публикуем {what} · {key}")
+        return False
     sport, market = meta.get("sport"), meta.get("market")
     # _bans() не только банит рынки: она обновляет авто-калибровку и список
     # «видов в проверке». Поэтому вызываем её всегда, даже при выключенном автобане
@@ -3200,7 +3284,7 @@ def _tennis_text(m: sources_tennis.TennisMatch, f: TennisForecast,
             "league_ru": f"{m.tour} · {m.tournament}", "segment": f"{m.set_no}-й сет",
             "grade": ("B" if float(main["p"]) >= config.GOOD_P_CARD else "C")}
 
-    lines += _pick_block(label, main["p"], f"ТБ {main['line']:.1f} геймов", [])
+    lines += _pick_block(label, main["p"], f"ТБ {main['line']:.1f} геймов", [], meta)
     lines += _ladder_block(legs, main["line"])
     lines += _calc_block([
         f"Сетов уже: {a}:{b} · идёт {m.set_no}-й со счётом {m.current_games[0]}:{m.current_games[1]}",
