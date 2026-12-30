@@ -32,18 +32,52 @@ LEAGUE_HINTS: dict[str, list[str]] = {
     "NBA": ["NBA"],
     "WNBA": ["WNBA"],
     "Евролига": ["EuroLeague"],
+    "NBL Австралии": ["Australia - NBL"],
     "АПЛ": ["England - Premier League"],
-    "Ла Лига": ["Spain - LaLiga"],
+    "Чемпионшип": ["England - Championship"],
+    "Лига 1 Англии": ["England - League 1"],
+    "Ла Лига": ["Spain - La Liga"],
+    "Ла Лига 2": ["Spain - Segunda Division"],
     "Серия А": ["Italy - Serie A"],
+    "Серия B": ["Italy - Serie B"],
     "Бундеслига": ["Germany - Bundesliga"],
+    "2. Бундеслига": ["Germany - Bundesliga 2"],
     "Лига 1": ["France - Ligue 1"],
+    "Лига 2": ["France - Ligue 2"],
     "РПЛ": ["Russia - Premier League"],
     "Лига чемпионов": ["UEFA - Champions League"],
     "Лига Европы": ["UEFA - Europa League"],
+    "Лига Конференций": ["UEFA - Conference League"],
+    "Лига наций УЕФА": ["UEFA - Nations League"],
     "Эредивизи": ["Netherlands - Eredivisie"],
     "Лига Португалии": ["Portugal - Primeira Liga"],
-    "Суперлига Турции": ["Turkey - Super Lig"],
+    "Суперлига Турции": ["Turkey - Super League"],
+    "Лига Бельгии": ["Belgium - Pro League"],
+    "Премьершип Шотландии": ["Scotland - Premiership"],
+    "Чемпионшип Шотландии": ["Scotland - Championship"],
+    "Премьершип Уэльса": ["Wales - Premier League"],
+    "Суперлига Швейцарии": ["Switzerland - Super League"],
+    "Бундеслига Австрии": ["Austria - Bundesliga"],
+    "Премьер-лига Израиля": ["Israel - Premier League"],
+    "Лига MX": ["Mexico - Liga MX"],
+    "Лига Коста-Рики": ["Costa Rica - Primera Division"],
+    "Премьер-лига Таиланда": ["Thailand - League 1"],
+    "И-Лига Индии": ["India - Super League"],
+    "A-Лига Австралии": ["Australia - A League"],
+    "A-Лига Австралии (жен.)": ["Australia - A League Women"],
 }
+
+# Какие «периоды» Pinnacle считаем основным рынком матча. У футбола и баскетбола
+# это 0, а у хоккея (КХЛ) полный матч с тоталами лежит в периоде 6 — из-за этого
+# по КХЛ приходила только ставка на исход, а тоталов и фор не было вовсе.
+MAIN_PERIODS: dict[str, tuple[int, ...]] = {"hockey": (0, 6)}
+
+
+def _main_periods(sport: str, period) -> tuple[int, ...]:
+    """Периоды, в которых лежит основной рынок (для отбора тоталов/фор)."""
+    if period in (None, 0):
+        return MAIN_PERIODS.get(sport, (0,))
+    return (int(period),)
 
 _TRANSLIT = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
@@ -270,8 +304,9 @@ async def match_markets(session: aiohttp.ClientSession, sport: str, league_ru: s
     except Exception:
         return []
     mid = str(target["id"])
+    allowed = _main_periods(sport, period)
     return [m for m in markets
-            if m.get("period") == period and str(m.get("matchupId")) == mid]
+            if m.get("period") in allowed and str(m.get("matchupId")) == mid]
 
 
 async def find_price(session: aiohttp.ClientSession, sport: str, league_ru: str,
@@ -330,8 +365,9 @@ async def find_price(session: aiohttp.ClientSession, sport: str, league_ru: str,
     # в живом фиде поля matchupId нет — фильтруем по нему только если он есть
     markets = [m for m in markets
                if m.get("matchupId") is None or str(m.get("matchupId")) == mid]
+    allowed = _main_periods(sport, pnum)
     for mk in markets:
-        if mk.get("period") != pnum:
+        if mk.get("period") not in allowed:
             continue
         if str(mk.get("type") or "") != kind:
             continue
