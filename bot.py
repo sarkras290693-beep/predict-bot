@@ -687,6 +687,62 @@ def _segment_mark_meta(state: "BotState", meta: Optional[dict]) -> None:
     _segment_mark(state, meta.get("game_id"), meta.get("period"))
 
 
+def _seg_card(state: "BotState", game_id, period) -> Optional[dict]:
+    """Карточка, которая уже вышла на этот отрезок (по любому рынку)."""
+    gid, per = str(game_id or ""), period
+    for card in (state.cards or {}).values():
+        m = card.get("meta") or {}
+        if str(m.get("game_id") or "") != gid:
+            continue
+        try:
+            if int(m.get("period") or 0) != int(per or 0):
+                continue
+        except (TypeError, ValueError):
+            continue
+        if card.get("refs"):
+            return card
+    return None
+
+
+def _has_channel_ref(card: dict) -> bool:
+    if not config.CHANNEL:
+        return True
+    return any(str(r[0]) == str(config.CHANNEL) for r in (card.get("refs") or []))
+
+
+async def _catch_up_channel(app: Application, card: dict) -> bool:
+    """Досылаем в канал карточку, которая вышла раньше только в личку.
+
+    30.12: второй период Автомобилист — Металлург зашёл, а в канале карточки не
+    было вообще. Ставку уже не меняем (правило «одна на отрезок»), поэтому шлём
+    СОХРАНЁННЫЙ текст этой же карточки, а не новую ставку.
+    """
+    if not config.CHANNEL or _has_channel_ref(card):
+        return False
+    meta = card.get("meta") or {}
+    body = _short_text(meta) or card.get("text") or ""
+    if not body:
+        return False
+    for mode in ("Markdown", None):
+        try:
+            msg = await app.bot.send_message(config.CHANNEL, _cut(body), parse_mode=mode)
+        except TelegramError as e:
+            log.warning("канал: досылка не прошла (%s)", e)
+            continue
+        if msg is None:
+            continue
+        ref = f"{msg.chat_id}:{msg.message_id}"
+        card["refs"] = list(card.get("refs") or []) + [[msg.chat_id, msg.message_id]]
+        card.setdefault("short", []).append(ref)
+        card.setdefault("texts", {})[ref] = body
+        _save_json(config.DATA_DIR / "cards.json", app.bot_data["state"].cards)
+        _bump_published(app.bot_data["state"])
+        log.info("канал: дослал пропущенную карточку message_id=%s", msg.message_id)
+        _note(f"канал: дослал пропущенную карточку ({meta.get('bet_text') or ''})")
+        return True
+    return False
+
+
 def _card_key(meta: dict) -> str:
     return (f"{meta.get('game_id')}:p{meta.get('period')}:"
             f"{meta.get('market')}:{meta.get('line')}")
@@ -3581,6 +3637,12 @@ async def _post_or_skip(app: Application, key: str, text: str, meta: dict,
     # публикации не мог поменять ставку внутри четверти/периода/тайма/сета.
     if not (meta or {}).get("prematch") and _segment_closed(
             state, (meta or {}).get("game_id"), (meta or {}).get("period")):
+        # Ставку не меняем, но если прошлая карточка этого отрезка так и не дошла
+        # до канала — досылаем именно её (сохранённый текст), а не новую ставку.
+        prev_card = _seg_card(state, (meta or {}).get("game_id"), (meta or {}).get("period"))
+        if prev_card and not _has_channel_ref(prev_card):
+            if await _catch_up_channel(app, prev_card):
+                return False
         _log_skip(key, f"на этот отрезок ставка уже вышла — ставку не меняем · {key}")
         return False
     price = await _apply_market(app, meta)

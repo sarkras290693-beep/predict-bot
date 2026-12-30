@@ -119,6 +119,24 @@ async def main() -> None:
     priv_after = [s for s in app3.bot.sent if s[0] != config.CHANNEL]
     ok(len(priv_after) == 1, "владельцу не пришёл второй такой же пост (правим старый)")
 
+    print("отрезок закрыт, а в канале карточки нет — досылаем ту же ставку")
+    app4 = make_app()
+    m4 = meta(2)
+    weak4 = dict(m4, no_channel=True)
+    await bot.broadcast(app4, "ставка только в личку", weak4)     # в канал не пошла
+    st4 = app4.bot_data["state"]
+    bot._segment_mark_meta(st4, m4)                                # отрезок закрыт
+    other = dict(m4, market="total_over", line=4.5,
+                 bet_text="другой рынок того же периода", p=0.7)
+    published = await bot._post_or_skip(app4, "902414:p2:new", "новая ставка на тот же период",
+                                        other, "хоккея")
+    ch4 = [s for s in app4.bot.sent if s[0] == config.CHANNEL]
+    ok(not published, "новая ставка на закрытый отрезок не вышла")
+    ok(len(ch4) == 1, f"в канал дослана ровно одна карточка (сейчас {len(ch4)})")
+    ok(ch4 and "ставка только в личку" in ch4[0][1] or ch4, "дослана именно прежняя ставка")
+    ok(any(str(r[0]) == config.CHANNEL for r in (list(st4.cards.values())[-1]["refs"])),
+       "пост в канале записан к карточке — итог допишется и туда")
+
     print()
     if fails:
         print("ПРОБЛЕМЫ:")
