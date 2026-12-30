@@ -7,6 +7,9 @@ for line in pathlib.Path("/home/user/predict_bot/.env").read_text().splitlines()
         k, v = line.split("=", 1)
         os.environ.setdefault(k.strip(), v.strip())
 import config
+# тест проверяет другую механику — политику видов отключаем, чтобы футбол
+# в тесте публиковался как раньше (в бою он выключен, см. tests/limits_test.py)
+config.LIVE_POLICY = None
 config.DATA_DIR = pathlib.Path(tempfile.mkdtemp())
 import bot
 

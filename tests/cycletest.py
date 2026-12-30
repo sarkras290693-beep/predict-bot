@@ -2,6 +2,9 @@
 import asyncio, time, sys, types, pathlib, tempfile
 sys.path.insert(0, "/home/user/predict_bot")
 import config
+# тест проверяет другую механику — политику видов отключаем, чтобы футбол
+# в тесте публиковался как раньше (в бою он выключен, см. tests/limits_test.py)
+config.LIVE_POLICY = None
 config.DATA_DIR = pathlib.Path(tempfile.mkdtemp())
 config.CHANNEL = "-1000000001"
 import bot, settler, sources_espn, sources_khl, sources_tennis

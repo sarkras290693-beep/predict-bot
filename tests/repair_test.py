@@ -26,6 +26,9 @@ for line in pathlib.Path("/home/user/predict_bot/.env").read_text().splitlines()
         os.environ.setdefault(k.strip(), v.strip())
 
 import config  # noqa: E402
+# тест проверяет другую механику — политику видов отключаем, чтобы футбол
+# в тесте публиковался как раньше (в бою он выключен, см. tests/limits_test.py)
+config.LIVE_POLICY = None
 
 config.DATA_DIR = pathlib.Path(tempfile.mkdtemp(prefix="repair_"))
 config.CHANNEL = "-1000000001"

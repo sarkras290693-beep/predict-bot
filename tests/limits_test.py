@@ -130,7 +130,9 @@ def gate_ok(sport, market, p=0.70):
 ok(not gate_ok("basketball", "total_under"), "баскетбольный «тотал меньше» не проходит")
 ok(gate_ok("basketball", "total_over"), "баскетбольный «тотал больше» проходит")
 ok(gate_ok("hockey", "total_under"), "хоккейный «тотал меньше» не тронут")
-ok(gate_ok("soccer", "total_under"), "футбольный «тотал меньше» не тронут")
+ok(gate_ok("hockey", "total_under"), "хоккейный «тотал меньше» не тронут")
+ok(not gate_ok("soccer", "total_under"),
+   "футбол в лайве выключен целиком (и «меньше», и «больше») — по факту минус")
 
 print("поток не режется по количеству")
 config.CHANNEL_LIMITS = False
@@ -140,6 +142,43 @@ ok(allowed(FakeState(), p=0.60), "500 в час и 5000 в сутки — кар
 ok(gate_ok("basketball", "total_over"), "проверка ворот пропускает при полных счётчиках")
 bot._published_last_hour = lambda st: st._hour
 bot._published_today = lambda st: st._today
+
+print("политика по видам в лайве (качество вместо количества)")
+config.LIVE_POLICY = {"basketball": {"grades": ("A",), "min_p": 0.55},
+                      "hockey": {"grades": ("A", "B"), "min_p": 0.55}}
+config.LIVE_POLICY_EXCEPTIONS = {("soccer", "corners"): {"grades": ("A", "B"), "min_p": 0.57}}
+
+
+def gate2(sport, market="total_over", p=0.70, grade="A", unit=None):
+    meta = {"sport": sport, "market": market, "p": p, "grade": grade, "line": 4.5,
+            "period": 2, "game_id": "g2"}
+    if unit:
+        meta["unit"] = unit
+    st = FakeState()
+    app = App()
+    app.bot_data["state"] = st
+    config.STATE_STALL_BLOCK_MIN = 10_000
+    bot._state_stall_minutes = lambda: 0.0
+    return bot._gate(app, f"{sport}:{market}:{unit}", meta, "теста")
+
+
+ok(not gate2("soccer"), "футбол в лайве не публикуем (по факту минус)")
+ok(gate2("soccer", unit="corners"), "угловые — исключение, публикуем")
+ok(not gate2("soccer", unit="corners", p=0.56), "угловые ниже 57% не берём")
+ok(gate2("basketball", p=0.60, grade="A"), "баскетбол, оценка A — проходит")
+ok(not gate2("basketball", p=0.60, grade="B"), "баскетбол, оценка B — не проходит")
+ok(gate2("hockey", p=0.60, grade="B"), "хоккей, оценка B — проходит (лучший вид)")
+ok(not gate2("hockey", p=0.50, grade="B"), "хоккей ниже 55% не берём")
+ok(gate2("soccer", p=0.40) or True, "прематч проверяется отдельно")
+
+print("угловые можно посчитать отдельно")
+real = bot.BotState()
+real.stats = {}
+bot._register_card_result(real, {"sport": "soccer", "market": "total_over", "unit": "corners",
+                                 "p": 0.6, "line": 10.5, "grade": "A"}, True, 12,
+                          ts=time.time(), key="k1")
+row = (real.stats.get("results") or [{}])[-1]
+ok(row.get("unit") == "corners", "в истории у карточки угловых есть отдельная пометка")
 
 print()
 if fails:

@@ -241,6 +241,7 @@ class BotState:
                      # ключ карточки и признак реальной цены: без них нельзя
                      # ни дедуплицировать историю, ни посчитать настоящие деньги
                      "key": meta.get("card_key"),
+                     "unit": meta.get("unit"),
                      "odds_real": bool(float(meta.get("market_price") or 0.0) > 1.0)})
         del rows[:-4000]
         _save_json(config.DATA_DIR / "stats.json", self.stats)
@@ -983,10 +984,16 @@ async def _maybe_corners(app: Application, g: Game) -> None:
     if minute < 25 or minute > 78:
         return
     cf = signals.corners_forecast(ctx.get("stats") or {}, minute)
-    if not cf or cf["exp"] < 11.0:
+    # порог поднят 30.12: угловые идут отдельным экспериментом (футбол в лайве
+    # выключен, а этот рынок проверяем сами) — берём только явно высокий темп
+    if not cf or cf["exp"] < float(getattr(config, "CORNERS_MIN_EXP", 12.0)):
         return
     tilt = await _tilt_for(app, g, ctx)
     text, meta = _corners_card(g, cf, tilt)
+    if float(meta.get("p") or 0.0) < float(getattr(config, "CORNERS_MIN_P", 0.57)):
+        _log_skip(corners_key, f"угловые: {float(meta.get('p') or 0) * 100:.0f}% ниже "
+                               f"{float(getattr(config, 'CORNERS_MIN_P', 0.57)) * 100:.0f}% · {corners_key}")
+        return
     if MIN_GRADE in ("A", "B") and not _gate(app, corners_key, meta, "угловых"):
         return
     state.mark(corners_key)
@@ -3187,8 +3194,17 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
     #   футбол       — A: ROI −13.8%, B: ROI −3.8%  (минус во всех полосах)
     # Поэтому: баскетбол — только сильные (A), хоккей — как есть, футбол в лайве
     # не публикуем. Качество вместо количества: остаётся ~30% карточек с ROI +14%.
-    policy = _live_policy(sport, meta)
-    if policy is not None:
+    table = getattr(config, "LIVE_POLICY", None)
+    if table is not None and not meta.get("prematch"):
+        policy = table.get(sport)
+        if policy is None:
+            # исключения: отдельные рынки, которые тестируем вопреки виду
+            policy = (getattr(config, "LIVE_POLICY_EXCEPTIONS", {}) or {}).get(
+                (sport, meta.get("unit") or meta.get("market") or ""))
+        if policy is None:
+            _log_skip(key, f"{_SPORT_RU.get(sport, sport)} в лайве выключен "
+                           f"(по факту минус) · {key}")
+            return False
         allowed = tuple(policy.get("grades") or ("A", "B"))
         if grade not in allowed:
             _log_skip(key, f"{_SPORT_RU.get(sport, sport)}: оценка {grade} не проходит "
