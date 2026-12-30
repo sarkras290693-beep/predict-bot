@@ -347,6 +347,30 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
                         existing = cand
                         break
         if existing and existing.get("refs"):
+            # 30.12: карточка жила только в личке (в канал не проходила), а потом
+            # стала проходной — раньше мы её только «обновляли», и канал так и не
+            # получал ставку. Теперь: если канал разрешён, а поста там нет — добьём.
+            refs = existing.get("refs") or []
+            has_channel = (not config.CHANNEL) or any(
+                str(r[0]) == str(config.CHANNEL) for r in refs)
+            if not has_channel and _channel_allowed(state, meta) \
+                    and not (meta or {}).get("no_channel"):
+                try:
+                    got = await app.bot.send_message(config.CHANNEL, short or text,
+                                                     parse_mode="Markdown")
+                    existing["refs"] = list(refs) + [[got.chat_id, got.message_id]]
+                    existing.setdefault("short", []).append(f"{got.chat_id}:{got.message_id}")
+                    existing.setdefault("texts", {})[f"{got.chat_id}:{got.message_id}"] = short or text
+                    _bump_published(state)
+                    _note(f"канал: дослал ранее пропущенную карточку {_card_key(meta)}")
+                except TelegramError as e:
+                    log.warning("канал: досылка не прошла (%s)", e)
+                    _note(f"канал: досылка не прошла — {e}")
+                n = await _refresh_card(app, existing, text, short or "")
+                _need_sync()
+                log.info("карточка %s: обновил посты (%d), в канале: %s",
+                         _card_key(meta), n, "да" if has_channel else "дослал")
+                return [list(r) for r in existing["refs"]]
             n = await _refresh_card(app, existing, text, short)
             if n:
                 log.info("обновил существующую карточку %s (постов: %d)", _card_key(meta), n)
@@ -359,28 +383,58 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
         meta["channel"] = to_channel
 
     # 1) Канал — короткая версия (если не выбрали лимит на этот час)
-    if config.CHANNEL and not to_channel:
-        why = _channel_block_reason(state, meta)
-        log.info("канал пропущен (%s): карточка только в личку владельцу", why)
-        _log_skip(_card_key(meta), f"в канал не пошла — {why} · {_card_key(meta)}")
+    channel_why = ""
+    if not to_channel:
+        channel_why = _channel_block_reason(state, meta)
+        log.info("канал пропущен (%s): карточка только в личку владельцу", channel_why)
+        _log_skip(_card_key(meta), f"в канал не пошла — {channel_why} · {_card_key(meta)}")
+    elif not config.CHANNEL:
+        # 30.12: карточка уходила владельцу, а в канал не шла, и причины не было
+        # видно ни в журнале, ни в самом посте. Теперь пишем и туда, и туда.
+        channel_why = "канал не настроен (TELEGRAM_CHANNEL пустой)"
+        log.warning("канал не настроен: TELEGRAM_CHANNEL пустой — только личка")
+        _log_skip(_card_key(meta), f"в канал не пошла — {channel_why} · {_card_key(meta)}")
     if config.CHANNEL and to_channel:
-        for attempt in (1, 2):
-            try:
-                msg = await app.bot.send_message(config.CHANNEL, channel_text,
-                                                 parse_mode="Markdown")
-                if msg is not None:
-                    entries.append((msg.chat_id, msg.message_id, channel_text, bool(short)))
-                    _bump_published(state)
+        for mode in ("Markdown", None):
+            for attempt in (1, 2):
+                try:
+                    msg = await app.bot.send_message(config.CHANNEL, channel_text,
+                                                     parse_mode=mode)
+                    break
+                except TelegramError as e:
+                    pause = _flood_pause(e)
+                    if pause and attempt == 1:
+                        log.warning("канал: притормозил на %.0f с (%s)", pause, e)
+                        await asyncio.sleep(pause)
+                        continue
+                    msg = None
+                    if mode == "Markdown":
+                        # чаще всего это кривая разметка в тексте: пробуем без неё,
+                        # чтобы карточка всё-таки дошла до канала
+                        log.warning("канал: разметка не прошла (%s) — отправляю без неё", e)
+                        _note(f"канал: разметка не прошла ({e}) — отправляю без неё")
+                    else:
+                        channel_why = f"Telegram не принял пост: {e}"
+                        log.warning("канал %s: %s — проверьте права администратора",
+                                    config.CHANNEL, e)
+                        _note(f"канал: пост не ушёл — {e}")
+                        _log_skip(_card_key(meta),
+                                  f"в канал не пошла — {channel_why} · {_card_key(meta)}")
+                    break
+            if msg is not None:
+                entries.append((msg.chat_id, msg.message_id, channel_text, bool(short)))
+                _bump_published(state)
+                log.info("канал: карточка отправлена message_id=%s", msg.message_id)
+                channel_why = ""
                 break
-            except TelegramError as e:
-                pause = _flood_pause(e)
-                if pause and attempt == 1:
-                    log.warning("канал: притормозил на %.0f с (%s)", pause, e)
-                    await asyncio.sleep(pause)
-                    continue
-                log.warning("канал %s: %s — добавьте бота администратором с правом публикации",
-                            config.CHANNEL, e)
-                break
+
+    # 1б) Если карточка в канал не пошла — причина должна быть видна в самом посте,
+    #     иначе владелец видит прогноз в боте и не понимает, где канал.
+    if channel_why:
+        text = (f"⛔ В КАНАЛ НЕ ПОШЛА: {channel_why}\n"
+                f"_в боте показываю всегда, в канал — только когда всё в порядке_\n\n{text}")
+        if short:
+            short = (f"⛔ в канал не пошла: {channel_why}\n\n{short}")
 
     # 2) Мессенджер MAX (если настроен)
     max_pub: Optional[MaxPublisher] = app.bot_data.get("max")
