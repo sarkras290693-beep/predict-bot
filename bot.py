@@ -3646,7 +3646,13 @@ async def handle_hockey(app: Application, g: Game) -> None:
         ctx = await _match_ctx(app, g)
         tilt = await _tilt_for(app, g, ctx)
         if not tilt.ok and elapsed < 4:
-            return                     # нет ни бросков, ни времени — ждём
+            # КХЛ не отдаёт ни броски, ни часы: пока период идёт меньше 4 минут,
+            # ставить не на чем. Раньше бот молчал, и было не понять — он смотрит
+            # матч или уже забыл про него. Теперь это видно в журнале.
+            _log_skip(f"{g.id}:p{period}",
+                      f"хоккей: ждём данные — период идёт {elapsed:.1f} мин, "
+                      f"бросков ещё нет · {g.id}:p{period}")
+            return
         f = _hockey_forecast(app, g, period, elapsed, periods)
         if f:
             mb = _market_bias(g, f, "hockey", ctx, 1.0 / 3.0)
