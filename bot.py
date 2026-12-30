@@ -626,47 +626,37 @@ def _flood_pause(e: Exception) -> float:
     return max(1.0, min(30.0, secs))
 
 
-async def _post_orphan_itog(app: Application, card: dict, tail: str, key: str) -> bool:
-    """Опубликовать итог карточки, чьи посты потерялись.
+async def _notify_orphan_itog(app: Application, card: dict, tail: str, key: str) -> bool:
+    """Итог карточки, чей пост потерялся: сообщаем ТОЛЬКО владельцу в личку.
 
-    Такое бывает, когда бот опубликовал карточку, а состояние сохранить не
-    успел (30.12: прогон потерял связь с репозиторием). Прогноз в канале есть,
-    итога нет — теперь итог приходит отдельным сообщением, и карточка попадает
-    в статистику на общих основаниях.
+    В канал такое писать нельзя: подписчик видит итог без карточки и не понимает,
+    откуда он взялся (замечание 30.12). Если нужен итог именно в старом посте —
+    пришлите ссылку на пост, бот допишет его туда через repair.json.
     """
     meta = card.get("meta") or {}
-    head = "🏁 *ИТОГ · восстановлено*"
+    owner = int(getattr(config, "OWNER_CHAT_ID", 0) or 0)
+    if not owner:
+        return True
     teams = " — ".join(x for x in (meta.get("home"), meta.get("away")) if x)
     seg = meta.get("segment") or meta.get("period_label") or ""
-    lines = [head]
+    lines = ["🏁 *ИТОГ (в канал не публиковал)*"]
     if teams:
         lines.append(f"_{teams}{(' · ' + seg) if seg else ''}_")
     if meta.get("bet_text"):
         lines.append(f"🎯 БЕРЁМ: {meta['bet_text']}")
     if tail:
-        lines.append("")
-        lines.append(tail)
+        lines += ["", tail]
+    lines += ["", "_Пост этой карточки не найден: её id не сохранился. Если нужен "
+                  "итог в самом посте — пришлите ссылку на него._"]
     text = _cut("\n".join(lines))
-    sent = 0
-    targets = [config.CHANNEL] if config.CHANNEL else []
-    owner = int(getattr(config, "OWNER_CHAT_ID", 0) or 0)
-    if owner:
-        targets.append(owner)
-    for chat in targets:
+    for mode in ("Markdown", None):
         try:
-            await app.bot.send_message(chat, text, parse_mode="Markdown")
-            sent += 1
+            await app.bot.send_message(owner, text, parse_mode=mode)
+            _note(f"итог без поста: сообщил только владельцу · {key}")
+            return True
         except TelegramError as e:
-            log.warning("итог-восстановление %s в %s: %s", key, chat, e)
-            try:
-                await app.bot.send_message(chat, text)
-                sent += 1
-            except TelegramError as e2:
-                log.warning("итог-восстановление без разметки: %s", e2)
-        await asyncio.sleep(1.5)
-    if sent:
-        _note(f"итог без поста (восстановление) · {key}")
-    return bool(sent) or not targets
+            log.warning("итог-уведомление %s: %s", key, e)
+    return True
 
 
 async def _append_itog(app: Application, card: dict, tail: str, key: str,
@@ -675,10 +665,11 @@ async def _append_itog(app: Application, card: dict, tail: str, key: str,
     texts = card.get("texts") or {}
     refs = card.get("refs") or []
     if not refs:
-        # Посты карточки неизвестны (например, состояние тогда не сохранилось).
-        # Раньше такая карточка молча уходила в статистику — в канале ни итога,
-        # ни объяснения. Теперь сообщаем итог отдельным сообщением.
-        return await _post_orphan_itog(app, card, tail or short_tail, key)
+        # Пост карточки неизвестен (его id не сохранился). В КАНАЛ ничего не
+        # пишем: подписчику непонятно, откуда взялся итог без карточки, и это
+        # выглядит как мусор. Итог уходит только владельцу в личку, а в канал
+        # его можно дописать, если прислать ссылку на пост (см. repair.json).
+        return await _notify_orphan_itog(app, card, tail or short_tail, key)
     done = 0
     for chat_id, message_id in refs:
         if done:
@@ -4178,6 +4169,23 @@ async def cmd_cards(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Открытых карточек: {n}" + (f"\n{keys}" if keys else ""))
 
 
+def _parse_post_link(link: str) -> Optional[list[int]]:
+    """Ссылка на пост канала → [chat_id, message_id].
+
+    Понимает приватные ссылки вида https://t.me/c/1004378952170/12345.
+    Нужна, чтобы дописать итог ИМЕННО в старый пост, а не публиковать новый.
+    """
+    m = re.search(r"t\.me/c/(\d+)/(\d+)", str(link or ""))
+    if not m:
+        return None
+    digits = m.group(1)
+    # в ссылке бывает и «внутренний» номер канала (4378952170), и полный
+    # (-1004378952170 без минуса) — приводим к одному виду
+    if digits.startswith("100") and len(digits) >= 13:
+        digits = digits[3:]
+    return [-int("100" + digits), int(m.group(2))]
+
+
 def _apply_repair(app: Application) -> None:
     """Догнать карточки, которые вышли в канал, но не попали в сохранённое состояние.
 
@@ -4206,10 +4214,30 @@ def _apply_repair(app: Application) -> None:
         meta = row.get("meta") or {}
         if not key or not meta or key in state.cards:
             continue
-        state.add_card(key, meta, [])
+        # Пост карточки: итог надо дописать в него, а не публиковать новое
+        # сообщение. Текст поста обязателен — иначе правка затрёт саму карточку
+        # (Telegram заменяет текст целиком), поэтому без текста пост не берём.
+        text = str(row.get("text") or "")
+        refs: list[list[int]] = []
+        if text:
+            for r in row.get("refs") or []:
+                try:
+                    refs.append([int(r[0]), int(r[1])])
+                except (TypeError, ValueError, IndexError):
+                    continue
+            got = _parse_post_link(row.get("link") or "")
+            if got and got not in refs:
+                refs.append(got)
+        entries = [(cid, mid, text, False) for cid, mid in refs]
+        state.add_card(key, meta, entries)
         if row.get("ts"):
             state.cards[key]["ts"] = float(row["ts"])
         added += 1
+        if refs:
+            log.info("восстановление: %s — итог допишем в пост %s/%s",
+                     key, refs[0][0], refs[0][1])
+        else:
+            log.info("восстановление: %s — поста нет, итог уйдёт только владельцу", key)
     try:
         path.unlink()
     except OSError:
