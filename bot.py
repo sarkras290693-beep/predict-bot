@@ -2933,9 +2933,9 @@ def _channel_allowed(state: "BotState", meta: Optional[dict]) -> bool:
     grade = (meta or {}).get("grade") or "C"
     hour = _published_last_hour(state)
     day = _published_today(state)
-    if hour >= config.CHANNEL_MAX_PER_HOUR:
+    if config.CHANNEL_MAX_PER_HOUR and hour >= config.CHANNEL_MAX_PER_HOUR:
         return False
-    if day >= config.CHANNEL_MAX_PER_DAY:
+    if config.CHANNEL_MAX_PER_DAY and day >= config.CHANNEL_MAX_PER_DAY:
         return False
     # планка растёт по мере расхода дневного бюджета — см. CHANNEL_P_TIERS
     p_meta = float((meta or {}).get("p") or 0.0)
@@ -3089,11 +3089,12 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
         _log_skip(key, f"залп: слишком часто публикуем — пропуск {what} · {key}")
         return False
     hour = _published_last_hour(state)
-    if hour >= config.MAX_CARDS_PER_HOUR and not (strong_a or config.COVER_ALL):
+    if config.MAX_CARDS_PER_HOUR and hour >= config.MAX_CARDS_PER_HOUR and not (
+            strong_a or config.COVER_ALL):
         _log_skip(key, f"часовой лимит {hour}/{config.MAX_CARDS_PER_HOUR}: пропуск {what} · {key}")
         return False
     pub = _published_today(state)
-    if pub >= config.MAX_CARDS_PER_DAY and not strong_a:
+    if config.MAX_CARDS_PER_DAY and pub >= config.MAX_CARDS_PER_DAY and not strong_a:
         _log_skip(key, f"дневной лимит {pub}/{config.MAX_CARDS_PER_DAY}: пропуск {what} · {key}")
         return False
     return True
@@ -4321,7 +4322,8 @@ async def prematch_scan(app: Application) -> None:
     if not state.last_games:
         return
     today_key = f"pm:{settler.day_key()}"
-    if int(state.sent.get(today_key) or 0) >= int(config.PREMARKET_MAX_PER_DAY):
+    _pmax = int(config.PREMARKET_MAX_PER_DAY or 0)
+    if _pmax and int(state.sent.get(today_key) or 0) >= _pmax:
         return
     now = time.time()
     try:
@@ -4397,7 +4399,8 @@ async def prematch_scan(app: Application) -> None:
                 return k[:len(pref)] + (k.split("_")[1] if len(k.split("_")) > 1 else "")
         return k
     for pk in found:
-        if int(state.sent.get(today_key) or 0) + sent_now >= int(config.PREMARKET_MAX_PER_DAY):
+        _pmax = int(config.PREMARKET_MAX_PER_DAY or 0)
+        if _pmax and int(state.sent.get(today_key) or 0) + sent_now >= _pmax:
             break
         if per_game.get(pk.game_id, 0) >= MAX_PER_GAME:   # не заваливаем один матч
             continue

@@ -1,7 +1,9 @@
 """Лимиты канала и выключенные рынки.
 
 Что проверяем:
-1) канал больше не получает всё подряд: есть лимит в час и в сутки;
+0) лимитов по количеству НЕТ (30.12): 500 карточек в час и 5000 в сутки не
+   мешают выйти следующей — поток режет только порог вероятности;
+1) если лимиты всё-таки включат, механика в час/в сутки и планка дня работают;
 2) планка для канала растёт по мере расхода дневного бюджета — слабые карточки
    не съедают бюджет утром, сильные вечерние ещё проходят;
 3) баскетбольный «тотал меньше» не публикуется (единственный устойчиво
@@ -52,10 +54,14 @@ def allowed(state, p=0.60, grade="B"):
     return bot._channel_allowed(state, meta)
 
 
-print("живые настройки канала (из config.py)")
-ok(config.CHANNEL_MAX_PER_HOUR >= 12, f"в час не меньше 12 карточек ({config.CHANNEL_MAX_PER_HOUR})")
-ok(config.CHANNEL_MAX_PER_DAY >= 100, f"в сутки не меньше 100 карточек ({config.CHANNEL_MAX_PER_DAY})")
-ok(config.CHANNEL_MAX_PER_HOUR <= config.CHANNEL_MAX_PER_DAY, "часовой лимит не больше суточного")
+print("живые настройки (из config.py): лимитов по количеству нет")
+ok(config.CHANNEL_LIMITS is False, "потолок канала выключен")
+ok(config.MAX_CARDS_PER_HOUR == 0, f"лимита в час нет ({config.MAX_CARDS_PER_HOUR})")
+ok(config.MAX_CARDS_PER_DAY == 0, f"лимита в сутки нет ({config.MAX_CARDS_PER_DAY})")
+ok(config.MAX_CARDS_PER_CYCLE == 0, f"лимита на цикл нет ({config.MAX_CARDS_PER_CYCLE})")
+ok(config.PREMARKET_MAX_PER_DAY == 0, f"у прематча лимита нет ({config.PREMARKET_MAX_PER_DAY})")
+ok(config.MAX_CARDS_PER_3MIN > 0, "защита от флуда Telegram осталась")
+ok(config.PUBLISH_MIN_P == 0.55, f"порог публикации прежний ({config.PUBLISH_MIN_P})")
 
 print("дневной бюджет")
 _real_today = bot._published_today
@@ -125,6 +131,15 @@ ok(not gate_ok("basketball", "total_under"), "баскетбольный «то�
 ok(gate_ok("basketball", "total_over"), "баскетбольный «тотал больше» проходит")
 ok(gate_ok("hockey", "total_under"), "хоккейный «тотал меньше» не тронут")
 ok(gate_ok("soccer", "total_under"), "футбольный «тотал меньше» не тронут")
+
+print("поток не режется по количеству")
+config.CHANNEL_LIMITS = False
+bot._published_last_hour = lambda st: 500
+bot._published_today = lambda st: 5000
+ok(allowed(FakeState(), p=0.60), "500 в час и 5000 в сутки — карточка всё равно в канал")
+ok(gate_ok("basketball", "total_over"), "проверка ворот пропускает при полных счётчиках")
+bot._published_last_hour = lambda st: st._hour
+bot._published_today = lambda st: st._today
 
 print()
 if fails:
