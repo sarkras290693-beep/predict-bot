@@ -4929,6 +4929,16 @@ async def _team_split(app: Application, g: Game, side: str) -> Optional[dict]:
     return data
 
 
+def _totals(st: Optional[tuple]) -> Optional[tuple]:
+    """(среднее, среднее, игры) -> (сумма, сумма, игры). Нужно для таблиц баскетбола."""
+    if not st or len(st) < 3:
+        return st
+    gf, ga, gp = float(st[0]), float(st[1]), int(st[2] or 0)
+    if gp <= 0:
+        return st
+    return (gf * gp, ga * gp, gp)
+
+
 def _split_line(g: Game, h: Optional[dict], a: Optional[dict]) -> str:
     """Строка для карточки: на каких играх считали и что они дали."""
     if not h or not a:
@@ -5008,9 +5018,18 @@ async def prematch_scan(app: Application) -> None:
             avg = float(g.ref.get("avg_total") or 2.7)
         boost = None
         if use_split:
-            h_stats = (h_split["gf"], h_split["ga"], h_split["n"])
-            a_stats = (a_split["gf"], a_split["ga"], a_split["n"])
+            # prematch._strength делит забитое на число игр, поэтому в срез кладём
+            # суммы, а не средние — иначе модель получает средние и делит их ещё раз.
+            hn = float(h_split["n"])
+            an = float(a_split["n"])
+            h_stats = (h_split["gf"] * hn, h_split["ga"] * hn, int(hn))
+            a_stats = (a_split["gf"] * an, a_split["ga"] * an, int(an))
             boost = 1.0                  # домашнее преимущество уже внутри среза
+        elif g.sport == "basketball":
+            # таблица баскетбола ESPN отдаёт очки В СРЕДНЕМ за игру, а модель ждёт
+            # суммы с числом игр — приводим к одному виду (иначе модель = рынок).
+            h_stats = _totals(h_stats)
+            a_stats = _totals(a_stats)
         try:
             picks = await prematch.evaluate(session, g, g.sport, g.league_ru, g.home, g.away,
                                             start, g.id, avg, h_stats, a_stats,
