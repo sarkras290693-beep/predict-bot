@@ -4102,6 +4102,44 @@ async def handle_soccer(app: Application, g: Game) -> None:
 # Цикл сканирования
 # ---------------------------------------------------------------------------
 
+def _soccer_pick(state: "BotState") -> list:
+    """Какие футбольные лиги опрашивать в этом скане.
+
+    Список лиг полный (206), но все сразу — это 206 запросов в минуту, ESPN
+    начинает отвечать 403. Идём по кругу окнами и всегда добавляем те лиги, где
+    прямо сейчас идёт матч, чтобы живой матч не выпал из поля зрения.
+    """
+    items = list(config.SOCCER_LEAGUES.items())
+    size = int(getattr(config, "SOCCER_SCAN_WINDOW", 0) or 0)
+    if size <= 0 or size >= len(items):
+        return items
+    st = state.stats if isinstance(getattr(state, "stats", None), dict) else None
+    if st is None:                     # состояние ещё не создано — начинаем с нуля
+        st = {}
+        try:
+            state.stats = st
+        except Exception:
+            pass
+    try:
+        start = int(st.get("soccer_rr") or 0) % len(items)
+    except Exception:
+        start = 0
+    picked = [items[(start + i) % len(items)] for i in range(size)]
+    st["soccer_rr"] = (start + size) % len(items)
+    hot = set()
+    for g in getattr(state, "last_games", []) or []:
+        if getattr(g, "sport", "") == "soccer" and getattr(g, "state", "") == "live":
+            lk = (getattr(g, "ref", {}) or {}).get("league_key")
+            if lk:
+                hot.add(lk)
+    seen = {lg for lg, _ in picked}
+    for lg, meta in items:
+        if lg in hot and lg not in seen:
+            picked.append((lg, meta))
+            seen.add(lg)
+    return picked
+
+
 async def scan(app: Application) -> None:
     state: BotState = app.bot_data["state"]
     if state.lock.locked():
@@ -4155,7 +4193,8 @@ async def scan(app: Application) -> None:
 
         # NHL + все футбольные и баскетбольные лиги параллельно
         tasks = [fetch_nhl_games(session)]
-        tasks += [_fetch_league(lg, meta) for lg, meta in config.SOCCER_LEAGUES.items()]
+        _soc = _soccer_pick(state)
+        tasks += [_fetch_league(lg, meta) for lg, meta in _soc]
         tasks += [_fetch_basketball(lg, meta) for lg, meta in config.BASKETBALL_LEAGUES.items()]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for r in results:
