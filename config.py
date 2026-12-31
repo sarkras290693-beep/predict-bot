@@ -375,7 +375,13 @@ MIN_GRADE = os.environ.get("MIN_GRADE", "B")
 
 TENNIS_ENABLED = os.environ.get("TENNIS_ENABLED", "1") == "1"
 
-STAKE_RUB = int(os.environ.get("STAKE_RUB", "1500"))   # «эталонная» ставка для расчёта выигрыша в карточках
+# Ставка на карточку. 31.12 владелец выбрал вариант 3: пока по новому отсчёту
+# не набралось 200 закрытых итогов — ставим 1 000 ₽, потом возвращаем 1 500 ₽.
+# Значение STAKE_RUB бот пересчитывает сам в начале каждого скана (см. _refresh_stake).
+STAKE_RUB = int(os.environ.get("STAKE_RUB", "1000"))   # ставка, которая идёт в карточки
+STAKE_RUB_SMALL = int(os.environ.get("STAKE_RUB_SMALL", "1000"))   # пока итогов мало
+STAKE_RUB_FULL = int(os.environ.get("STAKE_RUB_FULL", "1500"))     # после 200 итогов
+STAKE_BACK_RESULTS = int(os.environ.get("STAKE_BACK_RESULTS", "200"))
 # Банк, от которого считаем деньги в отчётах (владелец: 100 000 ₽).
 # Ставка 1 500 ₽ = 1.5% банка — умеренно; в карточке показываем выплату по ставке.
 BANK_RUB = int(os.environ.get("BANK_RUB", "100000"))

@@ -490,6 +490,29 @@ def _note(msg: str) -> None:
         pass
 
 
+def _refresh_stake(state: "BotState") -> int:
+    """Ставка 1 000 ₽, пока итогов нового отсчёта меньше 200; дальше 1 500 ₽.
+
+    Решение владельца 31.12 (вариант 3): пока выборки мало, банк бережём.
+    Значение читается из config.STAKE_RUB во всех местах карточки, поэтому
+    достаточно обновить его один раз в начале скана.
+    """
+    try:
+        ep = _epoch(state)
+        n = sum(1 for r in (state.stats.get("results") or [])
+                if not r.get("push") and float(r.get("ts") or 0.0) >= ep)
+    except Exception:
+        return int(getattr(config, "STAKE_RUB", 1000))
+    small = int(getattr(config, "STAKE_RUB_SMALL", 1000))
+    full = int(getattr(config, "STAKE_RUB_FULL", 1500))
+    need = int(getattr(config, "STAKE_BACK_RESULTS", 200))
+    want = full if n >= need else small
+    if int(getattr(config, "STAKE_RUB", 0)) != want:
+        _note(f"ставка: {want} ₽ (закрытых итогов нового отсчёта: {n} из {need})")
+        config.STAKE_RUB = want
+    return want
+
+
 # ---------------------------------------------------------------------------
 # Отсечка статистики: с этого поста всё считается заново
 # ---------------------------------------------------------------------------
@@ -1172,13 +1195,14 @@ async def _settle_corners(app: Application) -> None:
         won, push = (res is True), (res is None)
         p = float(meta.get("p") or 0)
         odds = (1.0 / p) if p > 0.02 else 0.0
-        money = 0.0 if push else ((config.STAKE_RUB * (odds - 1)) if won else -config.STAKE_RUB)
+        _st = float(meta.get("stake") or config.STAKE_RUB)
+        money = 0.0 if push else ((_st * (odds - 1)) if won else -_st)
         head = "↩️ *ВОЗВРАТ*" if push else ("✅ *ЗАШЛО*" if won else "❌ *НЕ ЗАШЛО*")
         tail = ("\n\n" + SEP + "\n"
                 f"📊 *ИТОГ · угловые*: {ch}:{ca} = {total} угловых\n"
                 f"{head} — {meta.get('bet_text')}\n"
                 f"💵 {'0' if push else ('+' if won else '−')}{_money(abs(money))} "
-                f"при ставке {_money(config.STAKE_RUB)}")
+                f"при ставке {_money(float(meta.get('stake') or config.STAKE_RUB))}")
         short_tail = settler.short_result_line(meta, ch, ca, won, push)
         if not await _append_itog(app, card, tail, key, short_tail):
             continue
@@ -4145,6 +4169,7 @@ async def scan(app: Application) -> None:
                 log.exception("tennis %s", getattr(m, "id", "?"))
 
         _reset_cycle_budget()
+        _refresh_stake(state)          # 1 000 ₽ пока итогов мало, потом 1 500 ₽
         for g in games:
             try:
                 if g.sport == "hockey":
