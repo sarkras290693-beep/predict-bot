@@ -400,7 +400,9 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
             sport=sport, league_ru=league_ru, home=home, away=away, start_ts=start_ts,
             market=kind, line=line, p=p_use, p_model=p_model, p_market=p_market,
             price=price, edge=edge, bet_text=_bet_text(sport, kind, line),
-            why=(_why_text(sport, exp_h, exp_a, mean)
+            # в карточке показываем цифры среза, а не подтянутые к рынку:
+            # направление ставки взято именно из них
+            why=(_why_text(sport, raw_h, raw_a, raw_h + raw_a)
                  + f" · по модели ставка проходит в {p_use * 100:.0f}% случаев"),
             game_id=game_id))
 
