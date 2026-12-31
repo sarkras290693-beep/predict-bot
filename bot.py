@@ -4817,7 +4817,7 @@ def _prematch_text(p: "prematch.Pick") -> str:
         f"💰 кф {p.price:.2f} · наша {p.p * 100:.0f}% · "
         f"{stake:,.0f} ₽ → {payout:,.0f} ₽".replace(",", " "),
         f"📊 рынок даёт {p.p_market * 100:.0f}% · запас {p.edge * 100:+.0f}%".replace("-", "−")
-        + (" · цена собрана из ИТ Pinnacle" if p.market == "btts" else ""),
+        + (" · цена собрана из ИТ Pinnacle" if p.market in ("btts", "both_over") else ""),
         f"🧮 {p.why}",
         *([f"📚 {p.extra['splits_text']}"] if p.extra.get("splits_text") else []),
         "",
@@ -5090,7 +5090,8 @@ async def prematch_scan(app: Application) -> None:
         market_map = {"total_over": "total_over", "total_under": "total_under",
                       "win_home": "home_more", "win_away": "away_more",
                       "it_home_over": "it_home_over", "it_away_over": "it_away_over",
-                      "btts": "btts", "hand_home": "hand_home", "hand_away": "hand_away"}
+                      "btts": "btts", "both_over": "both_over",
+                      "hand_home": "hand_home", "hand_away": "hand_away"}
         meta = {"sport": pk.sport, "game_id": pk.game_id, "period": 0, "start_ts": pk.start_ts,
                 "period_label": "матча", "market": market_map.get(pk.market, pk.market),
                 "line": pk.line, "bet_text": pk.bet_text, "p": pk.p,

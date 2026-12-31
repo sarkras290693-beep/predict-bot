@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 # какие рынки можно закрыть по счёту отрезка (остальные просто снимаем)
 SETTLEABLE = {"total_over", "total_under", "it_home_over", "it_away_over", "home_more",
-              "away_more", "both_min", "goal_in_period", "btts",
+              "away_more", "both_min", "goal_in_period", "btts", "both_over",
               "hand_home", "hand_away"}
 
 
@@ -104,6 +104,9 @@ def evaluate(meta: dict, h: int, a: int) -> bool:
         return (h + a) > line
     if m == "btts":
         return h > 0 and a > 0
+    if m == "both_over":
+        # обе команды больше линии (1.5 = у каждой минимум две шайбы)
+        return h > line and a > line
     if m == "hand_home":
         return h + line > a
     if m == "hand_away":
@@ -164,7 +167,7 @@ def short_result_line(meta: dict, h: int, a: int, won: bool, push: bool = False)
         detail = f"{h}:{a}"
     elif m in ("home_more", "away_more"):
         detail = f"{h}:{a}"
-    elif m in ("goal_in_period", "btts"):
+    elif m in ("goal_in_period", "btts", "both_over"):
         detail = f"{h}:{a} — {total} {unit_word(sport, total)}"
     else:
         detail = f"{h}:{a} = {total} {unit_word(sport, total)}"
@@ -199,7 +202,7 @@ def result_line(meta: dict, h: int, a: int, won: bool, push: bool = False) -> st
         detail = f"{h}:{a} в разрезе команд"
     elif m in ("home_more", "away_more"):
         detail = f"{h}:{a}"
-    elif m in ("goal_in_period", "btts"):
+    elif m in ("goal_in_period", "btts", "both_over"):
         detail = f"{h}:{a} — {total} {unit_word(sport, total)}"
     else:
         detail = f"{h}:{a} = {total} {unit_word(sport, total)}"
@@ -375,6 +378,7 @@ SPORT_MARKET_RU = {
     "basketball:it_home_over": "🏀 ИТБ хозяев", "basketball:it_away_over": "🏀 ИТБ гостей",
     "soccer:total_over": "⚽ тотал больше", "soccer:total_under": "⚽ тотал меньше",
     "soccer:goal_in_period": "⚽ гол в отрезке", "soccer:btts": "⚽ обе забьют",
+    "hockey:both_over": "🏒 обе больше линии",
     "hockey:total_over": "🏒 тотал больше", "hockey:total_under": "🏒 тотал меньше",
     "hockey:goal_in_period": "🏒 гол в периоде", "hockey:btts": "🏒 обе забросят",
     "corners:total_over": "🚩 угловые больше", "corners:total_under": "🚩 угловые меньше",
@@ -677,6 +681,7 @@ def summary_text(days: dict, title: str = "ИТОГИ ДНЯ", epoch: float = 0.
                  "soccer:it_away_over": "⚽ ИТБ гостей", "soccer:both_min": "⚽ обе забьют+",
                  "hockey:total_over": "🏒 тотал больше", "hockey:total_under": "🏒 тотал меньше",
                  "hockey:goal_in_period": "🏒 гол в периоде", "hockey:btts": "🏒 обе забросят",
+                 "hockey:both_over": "🏒 обе больше линии",
                  "corners:total_over": "🚩 угловые больше", "tennis:total_over": "🎾 геймы больше"}
     rows = []
     for key, m in sorted(bm.items(), key=lambda kv: -kv[1].get("cards", 0))[:5]:

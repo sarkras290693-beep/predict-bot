@@ -253,6 +253,21 @@ async def market_groups(session, sport: str, league_ru: str,
             da = devig([pa["over"], pa["under"]])
             if len(dh) == 2 and len(da) == 2:
                 out.append({"kind": "btts", "p_market": dh[0] * da[0], "derived": True})
+    # хоккей: «обе забьют» по одной шайбе — слишком мало (владелец 31.12),
+    # поэтому берём «обе больше линии»: сначала 1.5, если обе команды такой ИТ
+    # в линии есть, иначе 2.5. Цена — произведение двух реальных ИТ Pinnacle.
+    if sport == "hockey":
+        for ln in (1.5, 2.5):
+            ph = tt.get(("home", ln))
+            pa = tt.get(("away", ln))
+            if not (ph and pa):
+                continue
+            dh = devig([ph["over"], ph["under"]])
+            da = devig([pa["over"], pa["under"]])
+            if len(dh) == 2 and len(da) == 2:
+                out.append({"kind": "both_over", "line": ln,
+                            "p_market": dh[0] * da[0], "derived": True})
+                break
     return out
 
 
@@ -396,6 +411,8 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
             return
         if p_use < 0.20 or price > 5.5:      # слишком маловероятное — не публикуем
             return
+        if price < float(getattr(config, "PREMARKET_MIN_ODDS", 1.60)):
+            return                           # дешевле 1.60 не берём (владелец 31.12)
         picks.append(Pick(
             sport=sport, league_ru=league_ru, home=home, away=away, start_ts=start_ts,
             market=kind, line=line, p=p_use, p_model=p_model, p_market=p_market,
@@ -494,6 +511,15 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
                  allow=win_home >= win_away)
             _add("hand_away", -hp, g["away"], win_away / live, probs[1], push,
                  allow=win_away > win_home)
+        elif kind == "both_over":
+            pm_b = float(g.get("p_market") or 0.0)
+            ln = float(g.get("line") or 1.5)
+            if not (0.02 < pm_b < 1.0):
+                continue
+            p_model = _p_over(raw_h, ln) * _p_over(raw_a, ln)
+            # берём только когда цифры и правда ждут больше линии у каждой команды
+            _add("both_over", ln, 1.0 / pm_b, p_model, pm_b,
+                 allow=(raw_h > ln and raw_a > ln))
         elif kind == "btts":
             pm_btts = float(g.get("p_market") or 0.0)
             if not (0.02 < pm_btts < 1.0):
@@ -550,6 +576,9 @@ def _bet_text(sport: str, kind: str, line: Optional[float]) -> str:
         return f"фора {float(line):+g} на {who}{push}"
     if kind == "btts":
         return "обе забьют"
+    if kind == "both_over":
+        need = int(float(line or 1.5) + 0.5)
+        return f"обе больше {_fmt_line(float(line or 1.5))} шайб (у каждой минимум {need})"
     return "победа гостей"
 
 

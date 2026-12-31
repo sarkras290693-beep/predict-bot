@@ -350,6 +350,7 @@ PREMARKET_SPORTS = ("soccer", "hockey", "basketball")
 PREMARKET_BLEND = 0.35         # вес своей модели против рынка (рынок сильнее)
 PREMARKET_MIN_EDGE = 0.02      # минимальный запас против рыночной цены
 PREMARKET_PUBLISH_EDGE = 0.02  # с какого запаса публикуем (ставим по цифрам, не против них)
+PREMARKET_MIN_ODDS = float(os.environ.get("PREMARKET_MIN_ODDS", "1.60"))  # дешевле не берём (владелец 31.12)
 PREMARKET_MIN_GAP = 0.02
 PREMARKET_MAX_EDGE = 0.12      # больше — считаем ошибкой модели, а не запасом       # наша вероятность должна быть выше рыночной на 2 п.п.
 PREMARKET_MAX_PER_DAY = 0      # 0 — лимита нет: идёт всё, что проходит порог
