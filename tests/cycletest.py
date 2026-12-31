@@ -54,19 +54,30 @@ async def main():
 
         # ---------- БАСКЕТБОЛ: 1-я четверть -> конец ----------
         nb = await sources_espn.fetch_basketball_games(s, "nba", "NBA", config.BASKETBALL_LEAGUES["nba"])
-        g = nb[0]
-        g.state, g.period, g.clock = "live", 1, "7:20"
-        g.home_score, g.away_score = 12, 9
-        g.ref["period_scores"] = {1: (12, 9)}
-        await bot.handle_basketball(app, g)
-        n1 = len(sent)
-        g.period, g.clock = 2, "11:00"           # четверть закончилась
-        g.ref["period_scores"] = {1: (30, 26), 2: (0, 0)}
-        g.home_score, g.away_score = 30, 26
-        await bot.settle_open_cards(app, [g])
-        print(f"баскетбол: карточек {n1}, итог {'есть' if 'ИТОГ' in last_itog() else 'НЕТ'}")
-        if 'ИТОГ' not in last_itog(): problems.append("баскетбол: нет итога")
-        print("   ", last_itog().splitlines()[1] if last_itog() else "")
+        if not nb:
+            # утром по МСК матчей NBA может не быть вовсе — это не поломка
+            for lg in ("wnba", "nbl"):
+                nb = await sources_espn.fetch_basketball_games(
+                    s, lg, config.BASKETBALL_LEAGUES[lg]["name"], config.BASKETBALL_LEAGUES[lg])
+                if nb:
+                    break
+        if not nb:
+            print("баскетбол: матчей сейчас нет — блок пропущен")
+        else:
+            g = nb[0]
+            g.state, g.period, g.clock = "live", 1, "7:20"
+            g.home_score, g.away_score = 12, 9
+            g.ref["period_scores"] = {1: (12, 9)}
+            await bot.handle_basketball(app, g)
+            n1 = len(sent)
+            g.period, g.clock = 2, "11:00"           # четверть закончилась
+            g.ref["period_scores"] = {1: (30, 26), 2: (0, 0)}
+            g.home_score, g.away_score = 30, 26
+            await bot.settle_open_cards(app, [g])
+            print(f"баскетбол: карточек {n1}, итог {'есть' if 'ИТОГ' in last_itog() else 'НЕТ'}")
+            if 'ИТОГ' not in last_itog():
+                problems.append("баскетбол: нет итога")
+            print("   ", last_itog().splitlines()[1] if last_itog() else "")
 
         # ---------- КХЛ: 1-й период -> перерыв ----------
         kg = sources_espn.Game(id="KHL1", league="КХЛ", league_ru="КХЛ", sport="hockey",

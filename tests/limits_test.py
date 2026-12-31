@@ -177,8 +177,11 @@ real.stats = {}
 bot._register_card_result(real, {"sport": "soccer", "market": "total_over", "unit": "corners",
                                  "p": 0.6, "line": 10.5, "grade": "A"}, True, 12,
                           ts=time.time(), key="k1")
-row = (real.stats.get("results") or [{}])[-1]
+# 31.12: угловые переехали в отдельную статистику (свой канал, свой банк),
+# поэтому строка теперь лежит в corners_results, а не в общем results
+row = (real.stats.get("corners_results") or [{}])[-1]
 ok(row.get("unit") == "corners", "в истории у карточки угловых есть отдельная пометка")
+ok(not (real.stats.get("results") or []), "угловые не попадают в общую историю лайва")
 
 print()
 if fails:

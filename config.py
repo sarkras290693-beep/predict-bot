@@ -126,6 +126,10 @@ SOCCER_LEAGUES: dict[str, dict] = {
     "ind.1": {"name": "И-Лига Индии", "avg_total": 2.60},
     "aus.1": {"name": "A-Лига Австралии", "avg_total": 2.90},
     "nga.1": {"name": "Премьер-лига Нигерии", "avg_total": 2.40},
+    # добавлены 31.12: в этих лигах ESPN отдаёт угловые в протоколе, поэтому
+    # по ним можно считать и карточки на углы, и статистику
+    "ksa.1": {"name": "Саудовская лига", "avg_total": 2.75},
+    "rsa.1": {"name": "Премьер-лига ЮАР", "avg_total": 2.30},
     # --- Непопулярные лиги и кубки (днём по МСК тоже играют) ---
     "chi.1": {"name": "Чили", "avg_total": 2.55},
     "chi.2": {"name": "Чили 2", "avg_total": 2.45},
@@ -188,6 +192,10 @@ MARKET_ODDS_ENABLED = True
 # --- Предматчевые прогнозы (отдельный канал + личка) ----------------------
 PREMARKET_ENABLED = True
 PREMARKET_CHANNEL = os.environ.get("PREMARKET_CHANNEL", "")   # id нового канала (-100...)
+# Канал для футбольных угловых: отдельный, чтобы не мешать лайву по голам.
+# Если переменная пустая — id берётся из data/corners_chat.txt (бот запишет сам,
+# когда владелец напишет что-нибудь в этом канале).
+CORNERS_CHANNEL = os.environ.get("CORNERS_CHANNEL", "").strip()
 PREMARKET_SPORTS = ("soccer", "hockey", "basketball")
 PREMARKET_BLEND = 0.35         # вес своей модели против рынка (рынок сильнее)
 PREMARKET_MIN_EDGE = 0.03      # минимальный запас против рыночной цены

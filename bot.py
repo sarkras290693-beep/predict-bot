@@ -221,13 +221,18 @@ class BotState:
         if epoch and ts and float(ts) < epoch:
             return          # карточка открыта до отсечки — в новую статистику не идёт
         is_pre = bool(meta.get("prematch") or meta.get("pre"))
-        days = self.stats.setdefault("pre_days" if is_pre else "days", {})
+        # Угловые живут в отдельном канале и считаются отдельно: свой банк, своя
+        # проходимость. Иначе они разбавляли статистику лайва по голам, и ни то,
+        # ни другое нельзя было оценить.
+        is_corners = str(meta.get("unit") or "") == "corners"
+        days = self.stats.setdefault(
+            "corners_days" if is_corners else ("pre_days" if is_pre else "days"), {})
         day_key = settler.day_key()
         day = days.get(day_key) or settler.empty_day()
         days[day_key] = settler.add_result(day, meta, won, push)
         # построчная история: по ней считаются калибровка, рынки и автобан
         p = float(meta.get("p") or 0.0)
-        rows = self.stats.setdefault("results", [])
+        rows = self.stats.setdefault("corners_results" if is_corners else "results", [])
         rows.append({"ts": round(float(ts or time.time()), 1),
                      "sport": meta.get("sport"), "market": meta.get("market"),
                      "league": meta.get("league") or meta.get("league_ru"),
@@ -335,6 +340,11 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
     entries: list[tuple] = []                 # (chat_id, message_id, отправленный текст)
     short = _short_text(meta) if meta else ""
     channel_text = short or text
+    # Угловые идут в свой канал, остальное — в основной лайв. Пока канал угловых
+    # не привязан, карточка по углам выходит только владельцу в личку (молча
+    # сваливать её в общий канал нельзя: владелец просил отдельно).
+    target = _channel_for(meta or {})
+    is_corners = str((meta or {}).get("unit") or "") == "corners"
 
     # 0) По этой ставке пост уже есть — обновляем его, а не плодим дубль
     if meta:
@@ -351,12 +361,11 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
             # стала проходной — раньше мы её только «обновляли», и канал так и не
             # получал ставку. Теперь: если канал разрешён, а поста там нет — добьём.
             refs = existing.get("refs") or []
-            has_channel = (not config.CHANNEL) or any(
-                str(r[0]) == str(config.CHANNEL) for r in refs)
+            has_channel = (not target) or any(str(r[0]) == str(target) for r in refs)
             if not has_channel and _channel_allowed(state, meta) \
                     and not (meta or {}).get("no_channel"):
                 try:
-                    got = await app.bot.send_message(config.CHANNEL, short or text,
+                    got = await app.bot.send_message(target, short or text,
                                                      parse_mode="Markdown")
                     existing["refs"] = list(refs) + [[got.chat_id, got.message_id]]
                     existing.setdefault("short", []).append(f"{got.chat_id}:{got.message_id}")
@@ -388,17 +397,22 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
         channel_why = _channel_block_reason(state, meta)
         log.info("канал пропущен (%s): карточка только в личку владельцу", channel_why)
         _log_skip(_card_key(meta), f"в канал не пошла — {channel_why} · {_card_key(meta)}")
-    elif not config.CHANNEL:
+    elif is_corners and not target:
+        channel_why = ("канал угловых не привязан — напишите любое сообщение "
+                       "в канале угловых, бот запомнит его id")
+        log.warning("угловые: канал не привязан — только личка владельцу")
+        _log_skip(_card_key(meta), f"в канал не пошла — {channel_why} · {_card_key(meta)}")
+    elif not target:
         # 30.12: карточка уходила владельцу, а в канал не шла, и причины не было
         # видно ни в журнале, ни в самом посте. Теперь пишем и туда, и туда.
         channel_why = "канал не настроен (TELEGRAM_CHANNEL пустой)"
         log.warning("канал не настроен: TELEGRAM_CHANNEL пустой — только личка")
         _log_skip(_card_key(meta), f"в канал не пошла — {channel_why} · {_card_key(meta)}")
-    if config.CHANNEL and to_channel:
+    if target and to_channel:
         for mode in ("Markdown", None):
             for attempt in (1, 2):
                 try:
-                    msg = await app.bot.send_message(config.CHANNEL, channel_text,
+                    msg = await app.bot.send_message(target, channel_text,
                                                      parse_mode=mode)
                     break
                 except TelegramError as e:
@@ -416,7 +430,7 @@ async def broadcast(app: Application, text: str, meta: Optional[dict] = None) ->
                     else:
                         channel_why = f"Telegram не принял пост: {e}"
                         log.warning("канал %s: %s — проверьте права администратора",
-                                    config.CHANNEL, e)
+                                    target, e)
                         _note(f"канал: пост не ушёл — {e}")
                         _log_skip(_card_key(meta),
                                   f"в канал не пошла — {channel_why} · {_card_key(meta)}")
@@ -727,10 +741,40 @@ def _seg_card(state: "BotState", game_id, period) -> Optional[dict]:
     return None
 
 
-def _has_channel_ref(card: dict) -> bool:
-    if not config.CHANNEL:
+CORNERS_CHAT_FILE = "corners_chat.txt"
+
+
+def _corners_chat() -> str:
+    """id канала для угловых: сначала переменная, потом файл в data/."""
+    env = (getattr(config, "CORNERS_CHANNEL", "") or "").strip()
+    if env:
+        return env
+    try:
+        return (config.DATA_DIR / CORNERS_CHAT_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _bind_corners_chat(chat_id: int) -> None:
+    try:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        (config.DATA_DIR / CORNERS_CHAT_FILE).write_text(str(chat_id), encoding="utf-8")
+    except OSError as e:
+        log.warning("не смог записать канал угловых: %s", e)
+
+
+def _channel_for(meta: Optional[dict]) -> str:
+    """Канал для этой карточки: угловые — свой, всё остальное — основной лайв."""
+    if str((meta or {}).get("unit") or "") == "corners":
+        return _corners_chat()
+    return (getattr(config, "CHANNEL", "") or "").strip()
+
+
+def _has_channel_ref(card: dict, chat: Optional[str] = None) -> bool:
+    target = chat if chat is not None else _channel_for(card.get("meta") or {})
+    if not target:
         return True
-    return any(str(r[0]) == str(config.CHANNEL) for r in (card.get("refs") or []))
+    return any(str(r[0]) == str(target) for r in (card.get("refs") or []))
 
 
 async def _catch_up_channel(app: Application, card: dict) -> bool:
@@ -740,15 +784,16 @@ async def _catch_up_channel(app: Application, card: dict) -> bool:
     было вообще. Ставку уже не меняем (правило «одна на отрезок»), поэтому шлём
     СОХРАНЁННЫЙ текст этой же карточки, а не новую ставку.
     """
-    if not config.CHANNEL or _has_channel_ref(card):
-        return False
     meta = card.get("meta") or {}
+    chat = _channel_for(meta)
+    if not chat or _has_channel_ref(card, chat):
+        return False
     body = _short_text(meta) or card.get("text") or ""
     if not body:
         return False
     for mode in ("Markdown", None):
         try:
-            msg = await app.bot.send_message(config.CHANNEL, _cut(body), parse_mode=mode)
+            msg = await app.bot.send_message(chat, _cut(body), parse_mode=mode)
         except TelegramError as e:
             log.warning("канал: досылка не прошла (%s)", e)
             continue
@@ -4204,7 +4249,24 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     live = str(getattr(config, "CHANNEL", "") or "")
     if str(chat.id) == live or (getattr(chat, "username", "") and live.endswith(chat.username or "")):
         return                       # это основной канал, прематч сюда не привязываем
+    # Канал угловых: владелец добавляет бота в новый канал и пишет там любой пост —
+    # так бот узнаёт id. Привязываем только если это не канал прематча/лайва.
     if _prematch_chat():
+        corners_now = _corners_chat()
+        if not corners_now and str(chat.id) != str(_prematch_chat()):
+            _bind_corners_chat(int(chat.id))
+            _note(f"угловые: канал привязан — {chat.id} «{getattr(chat, 'title', '') or ''}»")
+            owner = config.OWNER_CHAT_ID
+            if owner:
+                try:
+                    await context.bot.send_message(
+                        owner,
+                        f"🚩 Канал угловых привязан: {getattr(chat, 'title', '') or chat.id}\n"
+                        f"id `{chat.id}` — карточки на углы пойдут сюда и тебе в личку.\n"
+                        f"Если это не тот канал — напиши, отвяжу.",
+                        parse_mode="Markdown")
+                except TelegramError:
+                    pass
         return                       # канал прематча уже выбран
     _bind_prematch_chat(int(chat.id))
     _note(f"прематч: канал привязан — {chat.id} «{getattr(chat, 'title', '') or ''}»")
@@ -4550,6 +4612,20 @@ async def post_summary(app: Application, manual: bool = False) -> None:
         except TelegramError as e:
             log.warning("сводка прематча: %s", e)
             _note(f"сводка прематча: ОШИБКА {e}")
+    # угловые — своя сводка в свой канал: отдельный банк и отдельная проверка
+    corners_chat = _corners_chat()
+    if corners_chat:
+        c_rows = state.stats.get("corners_results") or []
+        try:
+            c_text = settler.corners_summary(
+                c_rows, epoch=_epoch(state), bank=float(config.BANK_RUB),
+                stake=float(config.STAKE_RUB))
+            await app.bot.send_message(corners_chat, c_text, parse_mode="Markdown")
+            log.info("сводка угловых отправлена в канал %s", corners_chat)
+            _note("сводка угловых: отправлена")
+        except TelegramError as e:
+            log.warning("сводка угловых: %s", e)
+            _note(f"сводка угловых: ОШИБКА {e}")
     if manual:
         return
 

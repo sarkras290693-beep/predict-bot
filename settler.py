@@ -389,6 +389,93 @@ def _share_line(won: int, n: int, claim: float) -> str:
     return f"{won}/{n} · {mark} {fact:.0f}% (модель {claim:.0f}%)"
 
 
+def corners_summary(rows: list, epoch: float = 0.0, bank: float = 100000.0,
+                    stake: float = 1000.0) -> str:
+    """Итоги только по угловым — для отдельного канала.
+
+    Считаем по построчной истории угловых (своя статистика, свой банк): у канала
+    угловых другая логика отбора, смешивать её с лайвом по голам нельзя.
+    """
+    rows = [r for r in (rows or []) if float(r.get("ts") or 0.0) >= float(epoch or 0.0)]
+    if not rows:
+        return ("🚩 *ИТОГИ ДНЯ · УГЛОВЫЕ*\n" + SEP2 + "\n"
+                "😴 По угловым пока нет закрытых прогнозов — ждём матчи.\n\n"
+                "18+ Играй ответственно.")
+    today = day_key()
+
+    def block(rs: list) -> list[str]:
+        n = w = l = pu = 0
+        st = ret = 0.0
+        for r in rs:
+            n += 1
+            if r.get("push"):
+                pu += 1
+                continue
+            o = float(r.get("odds") or 0.0)
+            st += 1.0
+            if r.get("won"):
+                w += 1
+                ret += o
+            else:
+                l += 1
+        if not n:
+            return ["😴 Закрытых прогнозов пока нет — ждём матчи."]
+        share = w / max(1, w + l) * 100.0
+        roi_ = (ret - st) / st * 100.0 if st else 0.0
+        arrow = "🟢" if roi_ >= 0 else "🔴"
+        avg = st / max(1, w + l)
+        lines = [f"✅ Зашло: *{w}* ┃ ❌ Мимо: *{l}*"
+                 + (f" ┃ ↩️ Возвраты: *{pu}*" if pu else ""),
+                 f"🎯 Проходимость: *{share:.0f}%*",
+                 f"{arrow} ROI: *{roi_:+.1f}%* (флэт 1 ед.)"]
+        odds_sum = sum(float(r.get("odds") or 0.0) for r in rs if not r.get("push"))
+        if odds_sum:
+            lines.append(f"📈 Средний кф: ~{odds_sum / max(1, w + l):.2f}")
+        return lines
+
+    day_rows = [r for r in rows if day_key(float(r.get("ts") or 0.0)) == today]
+    tz = ZoneInfo(os.environ.get("SUMMARY_TZ", "Europe/Moscow"))
+    lines = ["🚩 *ИТОГИ ДНЯ · УГЛОВЫЕ*", SEP2]
+    if epoch:
+        stamp = datetime.fromtimestamp(float(epoch), tz).strftime("%d.%m %H:%M")
+        lines.append(f"🎬 Отсчёт с {stamp} МСК")
+    dd, mm = today[8:10], today[5:7]
+    lines += [f"🗓 {dd}.{mm} · закрыто прогнозов: *{len(day_rows)}*", ""]
+    lines += block(day_rows)
+
+    # по лигам за день: видно, где угловые считаются верно, а где нет
+    by_league: dict[str, list] = {}
+    for r in day_rows:
+        if r.get("push"):
+            continue
+        by_league.setdefault(str(r.get("league") or "—"), []).append(r)
+    parts = []
+    for lg, rs in sorted(by_league.items(), key=lambda x: -len(x[1])):
+        w = sum(1 for r in rs if r.get("won"))
+        st = len(rs)
+        ret = sum(float(r.get("odds") or 0.0) for r in rs if r.get("won"))
+        roi_ = (ret - st) / st * 100.0 if st else 0.0
+        mark = "🟢" if roi_ >= 0 else "🔴"
+        parts.append(f"{lg}: {w}/{st} · {mark} {roi_:+.0f}%")
+    if parts:
+        lines += ["", "🧩 *По лигам*"] + [f"├ {p_}" if i < len(parts) - 1 else f"└ {p_}"
+                                          for i, p_ in enumerate(parts[:8])]
+
+    # банк угловых отдельный: у канала своя касса
+    all_st = sum(1.0 for r in rows if not r.get("push"))
+    all_ret = sum(float(r.get("odds") or 0.0) for r in rows if r.get("won"))
+    cash = float(bank) + (all_ret - all_st) * float(stake)
+    arrow = "🟢" if cash >= float(bank) else "🔴"
+    lines += ["", "🏦 *Банк угловых*",
+              f"├ старт {int(bank):,} ₽ → сейчас {int(round(cash)):,} ₽ · {arrow} "
+              f"{int(round(cash - float(bank))):+,} ₽".replace(",", " "),
+              f"└ ставка {int(stake):,} ₽".replace(",", " ")]
+    lines += ["", "📚 *За всё время*"] + [f"├ {x}" if i < 2 else f"└ {x}"
+                                          for i, x in enumerate(block(rows))]
+    lines += ["", "_18+ Играй ответственно. Проигрыш не догоняем._"]
+    return "\n".join(lines)
+
+
 def breakdown_text(results: list, epoch: float = 0.0, title: str = "РАЗБОР СТАТИСТИКИ") -> str:
     """Инструмент разбора: где модель права, где врёт, что кормит канал.
 
