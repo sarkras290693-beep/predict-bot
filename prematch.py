@@ -268,7 +268,8 @@ def _clamp_near(x: float, ref: float, cap: float) -> float:
 
 async def evaluate(session, game, sport: str, league_ru: str, home: str, away: str,
                    start_ts: float, game_id: str, avg_total: float,
-                   home_stats, away_stats) -> list[Pick]:
+                   home_stats, away_stats,
+                   home_boost: Optional[float] = None) -> list[Pick]:
     """Ставки по матчу: наша вероятность, рынок, запас.
 
     Рынок Pinnacle берём не только как цену, но и как поверку модели: если модель
@@ -289,10 +290,14 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
     prob_cap = {"soccer": 0.12, "hockey": 0.12, "basketball": 0.10}.get(sport, 0.12)
 
     # --- модель -----------------------------------------------------------
-    if sport == "basketball":
-        exp_h, exp_a = expected_goals(avg_total, home_stats, away_stats, 1.0)
+    if home_boost is None:
+        # по умолчанию: баскетбол без поправки, футбол/хоккей +5% хозяевам.
+        # Если считаем по срезу «дома у хозяев / в гостях у гостей», поправка не
+        # нужна — домашнее преимущество уже внутри самих цифр.
+        boost = 1.0 if sport == "basketball" else 1.05
     else:
-        exp_h, exp_a = expected_goals(avg_total, home_stats, away_stats)
+        boost = float(home_boost)
+    exp_h, exp_a = expected_goals(avg_total, home_stats, away_stats, boost)
     mean = exp_h + exp_a
 
     def over_at(mu: float, line: float) -> float:

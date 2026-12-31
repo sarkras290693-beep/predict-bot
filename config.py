@@ -53,6 +53,12 @@ ESPN_SOCCER_STANDINGS = "https://site.api.espn.com/apis/v2/sports/soccer/{lg}/st
 ESPN_BASKETBALL_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/{lg}/scoreboard"
 ESPN_BASKETBALL_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/basketball/{lg}/summary?event={id}"
 ESPN_BASKETBALL_STANDINGS = "https://site.api.espn.com/apis/v2/sports/basketball/{lg}/standings"
+# Расписание команды: по нему считаем последние 10 домашних игр хозяев и
+# последние 10 гостевых игр гостей (просьба владельца 31.12).
+ESPN_TEAM_SCHEDULE = ("https://site.api.espn.com/apis/site/v2/sports/{path}/"
+                      "{lg}/teams/{team}/schedule")
+SPLIT_GAMES = int(os.environ.get("SPLIT_GAMES", "10"))       # сколько игр берём
+SPLIT_MIN_GAMES = int(os.environ.get("SPLIT_MIN_GAMES", "4"))  # меньше — не верим, берём таблицу
 
 KHL_SITE = "https://www.khl.ru"
 KHL_TOURNAMENT = 1436  # регулярный чемпионат 2026-27

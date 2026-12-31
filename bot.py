@@ -51,6 +51,7 @@ from predictor import (
     pct,
     _norm_cdf,
 )
+import sources_espn
 from sources_espn import (
     STANDINGS,
     Game,
@@ -4818,6 +4819,7 @@ def _prematch_text(p: "prematch.Pick") -> str:
         f"📊 рынок даёт {p.p_market * 100:.0f}% · запас {p.edge * 100:+.0f}%".replace("-", "−")
         + (" · цена собрана из ИТ Pinnacle" if p.market == "btts" else ""),
         f"🧮 {p.why}",
+        *([f"📚 {p.extra['splits_text']}"] if p.extra.get("splits_text") else []),
         "",
         "_модель проверяется: считаем по таблицам, сверяем с рынком_",
         "18+ Играй ответственно.",
@@ -4894,6 +4896,58 @@ async def prematch_catchup(app: Application) -> None:
               f"{meta.get('bet_text')}")
 
 
+_SPLIT_CACHE: dict[str, tuple[float, dict]] = {}
+SPLIT_TTL = 1800.0            # полчаса: расписание команды меняется только после матча
+
+
+async def _team_split(app: Application, g: Game, side: str) -> Optional[dict]:
+    """Последние игры команды на своей стороне (дома/в гостях) — с кэшем.
+
+    Владелец 31.12: прематч считаем по последним 10 домашним играм хозяев и
+    последним 10 гостевым играм гостей, а не по таблице сезона.
+    """
+    session = app.bot_data.get("http")
+    if session is None or g.source != "espn":
+        return None
+    team_id = str(g.ref.get("home_id" if side == "home" else "away_id") or "")
+    if not team_id:
+        return None
+    lg = str(g.ref.get("league_key") or "")
+    key = f"{g.sport}:{lg}:{team_id}:{side}"
+    hit = _SPLIT_CACHE.get(key)
+    if hit and time.time() - hit[0] < SPLIT_TTL:
+        return hit[1]
+    try:
+        data = await sources_espn.fetch_team_split(
+            session, g.sport, lg, team_id, side,
+            int(getattr(config, "SPLIT_GAMES", 10)))
+    except Exception as e:
+        log.warning("срез %s: %s", key, e)
+        return None
+    if data:
+        _SPLIT_CACHE[key] = (time.time(), data)
+    return data
+
+
+def _split_line(g: Game, h: Optional[dict], a: Optional[dict]) -> str:
+    """Строка для карточки: на каких играх считали и что они дали."""
+    if not h or not a:
+        return ""
+    unit = {"basketball": "очк.", "hockey": "шайб"}.get(g.sport, "гол.")
+    n = min(int(h.get("n") or 0), int(a.get("n") or 0))
+    if n <= 0:
+        return ""
+    if n % 10 == 1 and n % 100 != 11:
+        word = "игра"
+    elif n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        word = "игры"
+    else:
+        word = "игр"
+    return (f"последние {n} {word} на своей стороне: {g.home} дома "
+            f"{h['gf']:.1f} забито / {h['ga']:.1f} пропущено, "
+            f"{g.away} в гостях {a['gf']:.1f} / {a['ga']:.1f} {unit}")
+
+
 async def prematch_scan(app: Application) -> None:
     """Раз в ~20 минут: смотрим предстоящие матчи и ищем запас против рынка."""
     if not getattr(config, "PREMARKET_ENABLED", False):
@@ -4927,6 +4981,12 @@ async def prematch_scan(app: Application) -> None:
         start = _start_ts(g)
         if not (0 < start - now < horizon):
             continue
+        # 1) срез по последним играм на своей стороне (дома у хозяев, гостях у гостей)
+        h_split = await _team_split(app, g, "home")
+        a_split = await _team_split(app, g, "away")
+        use_split = (h_split and a_split
+                     and int(h_split.get("n") or 0) >= int(getattr(config, "SPLIT_MIN_GAMES", 4))
+                     and int(a_split.get("n") or 0) >= int(getattr(config, "SPLIT_MIN_GAMES", 4)))
         if g.sport == "hockey":
             if g.source == "khl":
                 h_stats = state.khl_table.get(str(g.ref.get("home_cid") or ""))
@@ -4946,14 +5006,23 @@ async def prematch_scan(app: Application) -> None:
             h_stats = STANDINGS.soccer(lg, str(g.ref.get("home_id") or ""))
             a_stats = STANDINGS.soccer(lg, str(g.ref.get("away_id") or ""))
             avg = float(g.ref.get("avg_total") or 2.7)
+        boost = None
+        if use_split:
+            h_stats = (h_split["gf"], h_split["ga"], h_split["n"])
+            a_stats = (a_split["gf"], a_split["ga"], a_split["n"])
+            boost = 1.0                  # домашнее преимущество уже внутри среза
         try:
             picks = await prematch.evaluate(session, g, g.sport, g.league_ru, g.home, g.away,
-                                            start, g.id, avg, h_stats, a_stats)
+                                            start, g.id, avg, h_stats, a_stats,
+                                            home_boost=boost)
         except Exception as e:
             log.warning("прематч %s: %s", g.id, e)
             continue
         refs_by_game[str(g.id)] = dict(g.ref or {})
+        split_txt = _split_line(g, h_split, a_split) if use_split else ""
         for pk in picks:
+            if split_txt:
+                pk.extra["splits_text"] = split_txt
             if pk.key in state.sent:
                 continue
             # оценка C в прематче — это запас меньше 6%: не публикуем

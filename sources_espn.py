@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -10,6 +11,8 @@ from typing import Any, Optional
 import aiohttp
 
 import config
+
+log = logging.getLogger("livepred")
 
 
 @dataclass
@@ -494,6 +497,80 @@ async def fetch_basketball_summary(session: aiohttp.ClientSession, league_key: s
 # ---------------------------------------------------------------------------
 # Таблицы (GF/GA) — кэш
 # ---------------------------------------------------------------------------
+
+async def fetch_team_split(session: aiohttp.ClientSession, sport: str, league_key: str,
+                            team_id: str, side: str, limit: int = 10) -> Optional[dict]:
+    """Последние игры команды на нужной стороне: дома или в гостях.
+
+    Владелец 31.12: прематч должен считаться не по таблице сезона, а по последним
+    10 домашним играм хозяев и последним 10 гостевым играм гостей. Здесь и берём
+    именно этот срез: фильтруем расписание команды по стороне и берём последние
+    завершённые матчи.
+
+    Возвращает {"n", "gf", "ga", "w", "d", "l", "games"} или None, если данных нет.
+    """
+    if not team_id:
+        return None
+    path = {"soccer": "soccer", "basketball": "basketball", "hockey": "hockey"}.get(sport)
+    if not path:
+        return None
+    if sport == "hockey":
+        league_key = "nhl"          # КХЛ ESPN не отдаёт, там остаётся таблица
+    url = config.ESPN_TEAM_SCHEDULE.format(path=path, lg=league_key, team=team_id)
+    try:
+        data = await fetch_json(session, url)
+    except Exception as e:
+        log.debug("расписание %s/%s: %s", sport, team_id, e)
+        return None
+    played: list[tuple[float, float, float]] = []      # (дата, забито, пропущено)
+    wins = draws = loses = 0
+    for ev in data.get("events") or []:
+        comps = ev.get("competitions") or []
+        if not comps:
+            continue
+        comp = comps[0]
+        st = (comp.get("status") or {}).get("type") or {}
+        if not (st.get("completed") or st.get("state") == "post"):
+            continue                     # матч ещё не сыгран
+        mine = theirs = None
+        for c in comp.get("competitors") or []:
+            if str(c.get("homeAway")) == side and \
+                    str((c.get("team") or {}).get("id")) == str(team_id):
+                mine = c              # наша команда на нужной стороне
+            elif str(c.get("homeAway")) != side:
+                theirs = c            # соперник — на противоположной
+        if mine is None or theirs is None:
+            continue                  # в этом матче команда играла не на этой стороне
+        try:
+            gf = float((mine.get("score") or {}).get("value"))
+            ga = float((theirs.get("score") or {}).get("value"))
+        except (TypeError, ValueError):
+            continue
+        ts = 0.0
+        try:
+            ts = datetime.datetime.fromisoformat(
+                str(ev.get("date") or "").replace("Z", "+00:00")).timestamp()
+        except Exception:
+            ts = 0.0
+        played.append((ts, gf, ga))
+    if not played:
+        return None
+    played.sort(key=lambda x: x[0])
+    last = played[-limit:]
+    n = len(last)
+    for _, gf, ga in last:               # счёт серии — по тем же играм, что и средние
+        if gf > ga:
+            wins += 1
+        elif gf < ga:
+            loses += 1
+        else:
+            draws += 1
+    return {"n": n,
+            "gf": sum(p[1] for p in last) / n,
+            "ga": sum(p[2] for p in last) / n,
+            "w": wins, "d": draws, "l": loses,
+            "side": side}
+
 
 class StandingsCache:
     def __init__(self) -> None:
