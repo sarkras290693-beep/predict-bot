@@ -40,10 +40,27 @@ FETCH_TIMEOUT = aiohttp.ClientTimeout(total=20, sock_connect=8)
 
 
 async def fetch_json(session: aiohttp.ClientSession, url: str, **kwargs) -> Any:
+    """GET+JSON с передышкой на лимитах ESPN.
+
+    31.12: после перехода на полный список лиг (221) бот получил серию 403, и ESPN
+    на несколько минут перестал отдавать вообще всё — включая NHL и теннис. Теперь
+    на 403/429 сначала ждём и пробуем ещё раз, и только потом сдаёмся.
+    """
+    import asyncio as _aio
+
     kwargs.setdefault("timeout", FETCH_TIMEOUT)
-    async with session.get(url, headers={"User-Agent": config.USER_AGENT}, **kwargs) as resp:
-        resp.raise_for_status()
-        return await resp.json(content_type=None)
+    last: Optional[Exception] = None
+    for attempt in range(3):
+        async with session.get(url, headers={"User-Agent": config.USER_AGENT}, **kwargs) as resp:
+            if resp.status in (403, 429) and attempt < 2:
+                await resp.release()
+                await _aio.sleep(1.5 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            return await resp.json(content_type=None)
+    if last:
+        raise last
+    raise RuntimeError("ESPN не ответил")
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +501,7 @@ class StandingsCache:
         self._soccer: dict[str, dict[str, tuple[float, float, int]]] = {}  # league -> {team_id: ...}
         self._basketball: dict[str, dict[str, tuple[float, float, int]]] = {}  # league -> {team_id: (ppg, opp, gp)}
         self._ts: float = 0.0
+        self._rr: int = 0            # указатель окна для таблиц футбольных лиг
 
     def fresh(self) -> bool:
         return time.time() - self._ts < config.STANDINGS_TTL and bool(self._hockey)
@@ -509,8 +527,18 @@ class StandingsCache:
                 except Exception:
                     return None
 
-        # NHL + все футбольные лиги + все баскетбольные лиги параллельно
-        soccer_keys = list(config.SOCCER_LEAGUES)
+        # NHL + футбольные лиги + баскетбольные лиги параллельно.
+        # Футбольных лиг теперь 221: качать таблицы по всем сразу — это 221 запрос
+        # подряд и бан от ESPN. Берём окно и двигаем его при каждом обновлении,
+        # поэтому за несколько обновлений таблицы есть по всем лигам.
+        all_soccer = list(config.SOCCER_LEAGUES)
+        cap = int(getattr(config, "STANDINGS_LEAGUES_MAX", 60) or 0)
+        if cap and cap < len(all_soccer):
+            start = self._rr % len(all_soccer)
+            soccer_keys = [all_soccer[(start + i) % len(all_soccer)] for i in range(cap)]
+            self._rr = (start + cap) % len(all_soccer)
+        else:
+            soccer_keys = all_soccer
         basket_keys = list(config.BASKETBALL_LEAGUES)
         urls = [config.ESPN_HOCKEY_STANDINGS]
         urls += [config.ESPN_SOCCER_STANDINGS.format(lg=lg) for lg in soccer_keys]
