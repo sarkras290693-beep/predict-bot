@@ -799,17 +799,32 @@ def _register_card_result(state: BotState, meta: dict, won: bool, total: int,
     if key:
         meta = dict(meta, card_key=key)
     state.register_result(meta, won, ts, push)
-    for leg in (meta.get("legs") or []):
-        leg_line = float(leg.get("line") or 0)
-        leg_meta = dict(meta, market="total_over", line=leg_line,
-                        p=float(leg.get("p") or 0),
-                        bet_text=f"тотал {meta.get('period_label') or 'отрезка'} "
-                                 f"больше {leg_line:.1f} ({leg.get('name', '')})")
+    # Ступени «лестницы» больше НЕ идут в общую статистику.
+    # 31.12 выяснилось: одна карточка писала 2–4 строки (главная ставка + каждая
+    # ступень), и в сводке это выглядело как 2–4 отдельные ставки по 1 500 ₽.
+    # Банк таял втрое быстрее реального, проходимость и калибровка считались по
+    # ставкам, которых подписчики не получали. Ступени копим отдельно — для
+    # будущего разбора, но в деньги и проценты они не входят.
+    legs = meta.get("legs") or []
+    if legs:
+        rows = state.stats.setdefault("leg_results", [])
+        for leg in legs:
+            try:
+                leg_line = float(leg.get("line") or 0)
+            except (TypeError, ValueError):
+                continue
+            rows.append({"ts": round(float(ts or time.time()), 1),
+                         "key": key, "sport": meta.get("sport"),
+                         "league": meta.get("league") or meta.get("league_ru"),
+                         "line": leg_line, "p": round(float(leg.get("p") or 0), 4),
+                         "odds": round(float(leg.get("odds") or 0), 3),
+                         "won": bool(total > leg_line),
+                         "push": bool(total == leg_line), "leg": True})
+        del rows[:-4000]
         try:
-            state.register_result(leg_meta, total > leg_line, ts,
-                                  total == leg_line)
+            _save_json(config.DATA_DIR / "stats.json", state.stats)
         except Exception:
-            log.exception("статистика линии %s", leg.get("name"))
+            log.exception("сохранение ступеней")
 
 
 def _flood_pause(e: Exception) -> float:
