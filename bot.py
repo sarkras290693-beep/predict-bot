@@ -5044,8 +5044,9 @@ async def prematch_scan(app: Application) -> None:
                 pk.extra["splits_text"] = split_txt
             if pk.key in state.sent:
                 continue
-            # оценка C в прематче — это запас меньше 6%: не публикуем
-            if getattr(config, "SKIP_GRADE_C", False) and pk.edge < 0.06:
+            # Публикуем, если по цифрам есть запас. Порог низкий, потому что
+            # направление теперь строго по срезу последних игр (не против него).
+            if pk.edge < float(getattr(config, "PREMARKET_PUBLISH_EDGE", 0.02)):
                 continue
             found.append(pk)
     found.sort(key=lambda x: -x.edge)
@@ -5094,7 +5095,7 @@ async def prematch_scan(app: Application) -> None:
                 "period_label": "матча", "market": market_map.get(pk.market, pk.market),
                 "line": pk.line, "bet_text": pk.bet_text, "p": pk.p,
                 "stake": float(config.STAKE_RUB), "home": pk.home, "away": pk.away,
-                "league_ru": pk.league_ru, "grade": "B" if pk.edge >= 0.06 else "C",
+                "league_ru": pk.league_ru, "grade": "A" if pk.edge >= 0.08 else "B",
                 "pre": True, "market_price": pk.price, "market_edge": pk.edge,
                 "prematch": True,
                 # нужно, чтобы закрыть карточку по протоколу, если матч пропадёт из выдачи

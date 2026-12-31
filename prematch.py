@@ -300,6 +300,15 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
     exp_h, exp_a = expected_goals(avg_total, home_stats, away_stats, boost)
     mean = exp_h + exp_a
 
+    # «сырые» цифры среза — до всякой подтяжки к рынку. Направление ставки берём
+    # именно отсюда, а не из смеси с рынком: иначе модель уходит против своих же
+    # показателей (владелец 31.12: «идём по цифрам, а не против них»).
+    raw_h, raw_a, raw_mean = exp_h, exp_a, mean
+    if sport == "basketball":
+        dir_h, dir_a = raw_h / raw_mean, raw_a / raw_mean
+    else:
+        dir_h, _, dir_a = _p_1x2(raw_h, raw_a)
+
     def over_at(mu: float, line: float) -> float:
         if sport == "basketball":
             return _p_over_normal(mu, max(6.0, 0.085 * mu), line)
@@ -367,7 +376,13 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
     k_cal = float(CALIB.get(sport, 1.0) or 1.0)
 
     def _add(kind: str, line: Optional[float], price: float,
-             p_model: float, p_market: float, push: float = 0.0) -> None:
+             p_model: float, p_market: float, push: float = 0.0,
+             allow: bool = True) -> None:
+        # Владелец 31.12: идём ТОЛЬКО по цифрам. Если по последним играм сильнее
+        # другой исход этого рынка (например, дома сильнее хозяева), этот исход
+        # не публикуем — против своих же показателей не ставим.
+        if not allow:
+            return
         p_use = blend * p_model + (1.0 - blend) * p_market
         if k_cal < 0.999:            # модель переоценивает себя — подтягиваем к 50/50
             p_use = 0.5 + (p_use - 0.5) * k_cal
@@ -427,8 +442,15 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
             live = max(1e-6, 1.0 - push)      # доля исходов, где ставка реально играет
             over_win = p_over(line)           # P(больше линии)
             under_win = max(0.0, 1.0 - over_win - push)   # P(меньше линии)
-            _add("total_over", line, g["over"], over_win / live, probs[0], push)
-            _add("total_under", line, g["under"], under_win / live, probs[1], push)
+            # куда смотрит срез: если цифры ждут больше линии — берём «больше»
+            if sport == "basketball":
+                raw_over = _norm_p_over(raw_mean, max(6.0, 0.085 * raw_mean), line)
+            else:
+                raw_over = _p_over(raw_mean, line)
+            _add("total_over", line, g["over"], over_win / live, probs[0], push,
+                 allow=raw_over >= 0.5)
+            _add("total_under", line, g["under"], under_win / live, probs[1], push,
+                 allow=raw_over < 0.5)
         elif kind == "team_total":
             probs = devig([g["over"], g["under"]])
             if len(probs) != 2:
@@ -444,8 +466,14 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
                 over_win = _p_over(exp_team, line)
                 push = _p_eq(exp_team, line)
             live = max(1e-6, 1.0 - push)
+            raw_team = raw_h if side == "home" else raw_a
+            if sport == "basketball":
+                raw_team_over = _norm_p_over(raw_team, max(6.0, 0.105 * raw_team), line)
+            else:
+                raw_team_over = _p_over(raw_team, line)
             _add("it_home_over" if side == "home" else "it_away_over", line,
-                 g["over"], over_win / live, probs[0], push)
+                 g["over"], over_win / live, probs[0], push,
+                 allow=raw_team_over >= 0.5)
         elif kind == "spread":
             hp = float(g["line"])
             probs = devig([g["home"], g["away"]])
@@ -460,15 +488,18 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
                 win_home, push = _spread_probs(exp_h, exp_a, hp)
             win_away = max(0.0, 1.0 - win_home - push)
             live = max(1e-6, 1.0 - push)
-            _add("hand_home", hp, g["home"], win_home / live, probs[0], push)
-            _add("hand_away", -hp, g["away"], win_away / live, probs[1], push)
+            _add("hand_home", hp, g["home"], win_home / live, probs[0], push,
+                 allow=win_home >= win_away)
+            _add("hand_away", -hp, g["away"], win_away / live, probs[1], push,
+                 allow=win_away > win_home)
         elif kind == "btts":
             pm_btts = float(g.get("p_market") or 0.0)
             if not (0.02 < pm_btts < 1.0):
                 continue
             p_model = max(0.0, min(1.0, (1.0 - math.exp(-exp_h)) * (1.0 - math.exp(-exp_a))))
             # своего рынка у Pinnacle нет — цену собираем из ИТ 0.5, так и подписываем
-            _add("btts", None, 1.0 / pm_btts, p_model, pm_btts)
+            _add("btts", None, 1.0 / pm_btts, p_model, pm_btts,
+                 allow=p_model >= 0.5)
         else:
             keys = ["home", "away"] + (["draw"] if g.get("draw") else [])
             probs = devig([g[k] for k in keys])
@@ -480,8 +511,10 @@ async def evaluate(session, game, sport: str, league_ru: str, home: str, away: s
             else:
                 t = ph + pa or 1.0
                 pm_home, pm_away = ph / t, pa / t
-            _add("win_home", None, g["home"], pm_home, probs[0])
-            _add("win_away", None, g["away"], pm_away, probs[1])
+            _add("win_home", None, g["home"], pm_home, probs[0],
+                 allow=dir_h >= dir_a)
+            _add("win_away", None, g["away"], pm_away, probs[1],
+                 allow=dir_a > dir_h)
 
     picks.sort(key=lambda x: -x.edge)
     return picks
