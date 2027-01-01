@@ -65,7 +65,7 @@ def make_app():
 # ---------------------------------------------------------------------------
 print("1. сохранение состояния сломалось → новые карточки не берём")
 
-meta = {"sport": "soccer", "market": "total_over", "line": 1.5, "p": 0.58,
+meta = {"sport": "soccer", "market": "total_over", "line": 1.5, "p": 0.63,
         "stake": 1500, "home": "A", "away": "B", "league_ru": "АПЛ",
         "period": 1, "period_label": "1-го тайма", "grade": "A"}
 

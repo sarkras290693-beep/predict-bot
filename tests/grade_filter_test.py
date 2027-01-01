@@ -31,7 +31,7 @@ def gate(meta):
     app = FakeApp()
     return bot._gate(app, "t:1", dict(meta), "футбола")
 
-base = {"sport": "soccer", "market": "total_over", "line": 1.5, "p": 0.58,
+base = {"sport": "soccer", "market": "total_over", "line": 1.5, "p": 0.63,
         "stake": 1500, "home": "A", "away": "B", "league_ru": "АПЛ",
         "period": 1, "period_label": "1-го тайма"}
 
@@ -41,10 +41,14 @@ ok(gate(dict(base, grade="A")) is True, "A — проходит")
 ok(gate(dict(base, grade="B")) is True, "B — проходит")
 ok(gate(dict(base, grade="C")) is False, "C — не проходит")
 
-print("прематч: запас меньше 6% = оценка C")
+print("прематч: публикуем только когда по цифрам есть запас")
 src = pathlib.Path("/home/user/predict_bot/bot.py").read_text()
-ok("SKIP_GRADE_C" in src and "pk.edge < 0.06" in src,
-   "в прематч-скане есть отсечка по запасу")
+ok("PREMARKET_PUBLISH_EDGE" in src,
+   "в прематч-скане есть отсечка по запасу из настроек")
+ok(float(getattr(config, "PREMARKET_PUBLISH_EDGE", 0)) > 0,
+   f"порог запаса задан и больше нуля ({getattr(config, 'PREMARKET_PUBLISH_EDGE', None)})")
+ok('"grade": "A" if pk.edge' in src,
+   "в прематче оценки только A и B (наблюдение C не публикуем)")
 
 print("карточка C не попадает в статистику публикаций")
 import inspect

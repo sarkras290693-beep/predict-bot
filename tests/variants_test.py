@@ -192,11 +192,13 @@ class FakeApp:
 base = {"sport": "hockey", "market": "total_over", "line": 1.5, "stake": 1500,
         "home": "A", "away": "B", "league_ru": "NHL", "period": 2,
         "period_label": "2-го периода", "grade": "B"}
-ok(float(config.PUBLISH_MIN_P) == 0.55, "порог 55% в конфиге")
+ok(float(config.PUBLISH_MIN_P) == 0.60, "порог 60% в конфиге (поднят 01.01)")
 ok(bot._gate(FakeApp(), "p:1", dict(base, p=0.50), "хоккея") is False,
    "50% — не публикуем")
-ok(bot._gate(FakeApp(), "p:2", dict(base, p=0.56), "хоккея") is True,
-   "56% — публикуем")
+ok(bot._gate(FakeApp(), "p:2", dict(base, p=0.56), "хоккея") is False,
+   "56% — уже не публикуем (порог 60%)")
+ok(bot._gate(FakeApp(), "p:2b", dict(base, p=0.61), "хоккея") is True,
+   "61% — публикуем")
 ok(bot._gate(FakeApp(), "p:3", dict(base, p=0.45, prematch=True), "хоккея") is True,
    "прематч порог не задевает")
 

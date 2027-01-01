@@ -3485,6 +3485,9 @@ def _gate(app: Application, key: str, meta: dict, what: str) -> bool:
     # Карточка с вероятностью 40% может быть выгодной по кэфу, но канал от неё
     # выглядит лотереей — владелец выбрал «чаще заходит, чем нет».
     _floor = float(getattr(config, "PUBLISH_MIN_P", 0.0) or 0.0)
+    if str(meta.get("unit") or "") == "corners":
+        # у угловых свой порог (решение владельца 31.12) — общий подъём их не двигает
+        _floor = min(_floor, float(getattr(config, "CORNERS_MIN_P", 0.55)))
     _p = float(meta.get("p") or 0.0)
     if _floor and not (meta.get("prematch") or meta.get("pre")) and _p and _p < _floor:
         _log_skip(key, f"вероятность {_p * 100:.0f}% ниже порога "

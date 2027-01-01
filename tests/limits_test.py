@@ -61,7 +61,7 @@ ok(config.MAX_CARDS_PER_DAY == 0, f"лимита в сутки нет ({config.M
 ok(config.MAX_CARDS_PER_CYCLE == 0, f"лимита на цикл нет ({config.MAX_CARDS_PER_CYCLE})")
 ok(config.PREMARKET_MAX_PER_DAY == 0, f"у прематча лимита нет ({config.PREMARKET_MAX_PER_DAY})")
 ok(config.MAX_CARDS_PER_3MIN > 0, "защита от флуда Telegram осталась")
-ok(config.PUBLISH_MIN_P == 0.55, f"порог публикации прежний ({config.PUBLISH_MIN_P})")
+ok(config.PUBLISH_MIN_P == 0.60, f"порог публикации 60% (по разбору истории, {config.PUBLISH_MIN_P})")
 
 print("дневной бюджет")
 _real_today = bot._published_today
@@ -70,11 +70,11 @@ bot._published_last_hour = lambda st: st._hour
 config.CHANNEL_LIMITS = True
 config.CHANNEL_MAX_PER_DAY = 60
 config.CHANNEL_MAX_PER_HOUR = 6
-config.PUBLISH_MIN_P = 0.55
+config.PUBLISH_MIN_P = 0.60
 config.CHANNEL_P_TIERS = ((0.5, 0.05), (0.8, 0.10))
 
 st = FakeState(published_today=0)
-ok(allowed(st, p=0.56), "в начале дня проходит карточка 56%")
+ok(allowed(st, p=0.61), "в начале дня проходит карточка 61%")
 
 print("счётчик не тянет за собой посты до включения лимитов")
 now = time.time()
@@ -104,9 +104,9 @@ ok(bot._channel_block_reason(FakeState(published_today=0, hour=0), {"no_channel"
    "рынок платит меньше расчётного", "цена рынка ниже расчётной — отдельная причина")
 
 print("планка растёт по бюджету")
-ok(bot._channel_floor(FakeState(published_today=0)) == 0.55, "в начале — 55%")
-ok(abs(bot._channel_floor(FakeState(published_today=36)) - 0.60) < 1e-9, "после 60% бюджета — 60%")
-ok(abs(bot._channel_floor(FakeState(published_today=50)) - 0.65) < 1e-9, "после 80% бюджета — 65%")
+ok(abs(bot._channel_floor(FakeState(published_today=0)) - 0.60) < 1e-9, "в начале — 60%")
+ok(abs(bot._channel_floor(FakeState(published_today=36)) - 0.65) < 1e-9, "после 60% бюджета — 65%")
+ok(abs(bot._channel_floor(FakeState(published_today=50)) - 0.70) < 1e-9, "после 80% бюджета — 70%")
 
 print("выключенные рынки")
 
